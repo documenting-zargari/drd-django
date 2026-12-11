@@ -68,11 +68,12 @@ class CategoryTreeTests(SimpleTestCase):
 
 class GetTreeCacheTests(SimpleTestCase):
     def setUp(self):
-        category_tree._cache = (None, None)
-        self.addCleanup(setattr, category_tree, "_cache", (None, None))
+        category_tree._cache = {}
+        self.addCleanup(setattr, category_tree, "_cache", {})
 
-    def _db(self, revision):
+    def _db(self, revision, name="rms"):
         db = MagicMock()
+        db.name = name
         db.collection.return_value.revision.return_value = revision
         db.aql.execute.side_effect = lambda q, **kw: iter(NODES)
         return db
@@ -90,6 +91,14 @@ class GetTreeCacheTests(SimpleTestCase):
         db.collection.return_value.revision.return_value = "r2"
         self.assertIsNot(get_tree(db), first)
         self.assertEqual(db.aql.execute.call_count, 2)
+
+    def test_keeps_one_tree_per_project_database(self):
+        rlb, kurdish = self._db("r1", "rms"), self._db("r1", "rld_kurdish")
+        kurdish.aql.execute.side_effect = lambda q, **kw: iter(NODES[:1])
+        self.assertIsNot(get_tree(rlb), get_tree(kurdish))
+        self.assertEqual(len(get_tree(kurdish).nodes), 1)
+        self.assertEqual(len(get_tree(rlb).nodes), len(NODES))
+        self.assertEqual(rlb.aql.execute.call_count + kurdish.aql.execute.call_count, 2)
 
 
 class HierarchyMismatchTests(SimpleTestCase):

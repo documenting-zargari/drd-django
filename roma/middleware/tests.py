@@ -2,82 +2,99 @@ import logging
 from unittest.mock import MagicMock, patch
 
 from django.http import JsonResponse
-from django.test import RequestFactory, TestCase
+from django.test import RequestFactory, TestCase, override_settings
 
+from projects import registry
+from projects.models import Project
+from roma import arango
 from roma.middleware.arangodb_middleware import ArangoDBMiddleware
 
 # Suppress logging during tests
 logging.disable(logging.CRITICAL)
 
 
+@override_settings(ARANGO_DB_NAME="rms")
 class ArangoDBMiddlewareTests(TestCase):
+    """The middleware picks the request's project and its database."""
+
     def setUp(self):
+        registry.clear()
+        self.addCleanup(registry.clear)
+        Project.objects.create(slug="kurdish", name="Kurdish", arango_db="rld_kurdish")
         self.factory = RequestFactory()
-        self.get_response_mock = MagicMock(return_value=JsonResponse({"status": "ok"}))
+        self.seen = {}
 
-    @patch("roma.middleware.arangodb_middleware.ArangoClient")
-    @patch("roma.middleware.arangodb_middleware.settings")
-    def test_successful_connection(self, mock_settings, mock_arango_client):
-        # Configure mock settings
-        mock_settings.ARANGO_DB_NAME = "test_db"
-        mock_settings.ARANGO_USERNAME = "test_user"
-        mock_settings.ARANGO_PASSWORD = "test_pass"
-        mock_settings.ARANGO_HOST = "http://localhost:8529"
+        def view(request):
+            self.seen["db_during_request"] = arango.current_db.get()
+            return JsonResponse({"status": "ok"})
 
-        # Mock the ArangoDB client and connection
-        mock_db = MagicMock()
-        mock_client_instance = MagicMock()
-        mock_client_instance.db.return_value = mock_db
-        mock_arango_client.return_value = mock_client_instance
+        self.middleware = ArangoDBMiddleware(view)
+        self.dbs = {"rms": MagicMock(name="rms"), "rld_kurdish": MagicMock(name="kurdish")}
+        patcher = patch("roma.middleware.arangodb_middleware.arango.get_db", side_effect=lambda name: self.dbs[name])
+        self.get_db = patcher.start()
+        self.addCleanup(patcher.stop)
 
-        # Initialize the middleware with successful connection
-        middleware = ArangoDBMiddleware(self.get_response_mock)
-
-        # Verify connection was made
-        self.assertEqual(middleware.db, mock_db)
-        self.assertIsNone(middleware.connection_error)
-
-        # Test middleware processing
+    def test_default_is_the_romani_project_on_the_configured_database(self):
         request = self.factory.get("/")
-        response = middleware(request)
-
-        # Assert that the DB was attached to the request
-        self.assertEqual(request.arangodb, mock_db)
-        self.assertEqual(request.arango_error, None)
-
-        # Assert that get_response was called
-        self.get_response_mock.assert_called_once_with(request)
-
-        # Verify response
+        response = self.middleware(request)
         self.assertEqual(response.status_code, 200)
+        self.assertEqual(request.project.slug, "rlb")
+        self.assertIs(request.arangodb, self.dbs["rms"])
+        self.assertIsNone(request.arango_error)
 
-    @patch("roma.middleware.arangodb_middleware.ArangoClient")
-    @patch("roma.middleware.arangodb_middleware.settings")
-    def test_connection_error(self, mock_settings, mock_arango_client):
-        # Configure mock settings
-        mock_settings.ARANGO_DB_NAME = "test_db"
-        mock_settings.ARANGO_USERNAME = "test_user"
-        mock_settings.ARANGO_PASSWORD = "test_pass"
-        mock_settings.ARANGO_HOST = "http://localhost:8529"
+    def test_x_project_header_selects_the_project_database(self):
+        request = self.factory.get("/", HTTP_X_PROJECT="kurdish")
+        self.middleware(request)
+        self.assertEqual(request.project.slug, "kurdish")
+        self.assertIs(request.arangodb, self.dbs["rld_kurdish"])
 
-        # Mock ArangoDB client to raise an exception
-        mock_client_instance = MagicMock()
-        mock_client_instance.db.side_effect = Exception("Connection failed")
-        mock_arango_client.return_value = mock_client_instance
+    def test_query_parameter_selects_the_project_when_no_header(self):
+        request = self.factory.get("/?project=kurdish")
+        self.middleware(request)
+        self.assertIs(request.arangodb, self.dbs["rld_kurdish"])
 
-        # Initialize middleware with failed connection
-        middleware = ArangoDBMiddleware(self.get_response_mock)
+    def test_header_wins_over_query_parameter(self):
+        request = self.factory.get("/?project=kurdish", HTTP_X_PROJECT="rlb")
+        self.middleware(request)
+        self.assertIs(request.arangodb, self.dbs["rms"])
 
-        # Verify connection error was captured
-        self.assertIsNone(middleware.db)
-        self.assertIsNotNone(middleware.connection_error)
+    def test_unknown_project_is_404_and_never_reaches_the_view(self):
+        response = self.middleware(self.factory.get("/", HTTP_X_PROJECT="nope"))
+        self.assertEqual(response.status_code, 404)
+        self.assertNotIn("db_during_request", self.seen)
+        self.get_db.assert_not_called()
 
-        # Test middleware processing
+    def test_model_access_during_the_request_uses_the_request_database(self):
+        self.middleware(self.factory.get("/", HTTP_X_PROJECT="kurdish"))
+        self.assertIs(self.seen["db_during_request"], self.dbs["rld_kurdish"])
+        self.assertIsNone(arango.current_db.get())  # reset afterwards
+
+    def test_connection_error_is_attached_and_the_request_continues(self):
+        self.get_db.side_effect = Exception("Connection failed")
         request = self.factory.get("/")
-        response = middleware(request)
-
-        # The middleware no longer returns an error response directly
-        # It now attaches the connection status to the request and continues
+        response = self.middleware(request)
         self.assertEqual(response.status_code, 200)
         self.assertIsNone(request.arangodb)
-        self.assertIsNotNone(request.arango_error)
+        self.assertIn("Connection failed", request.arango_error)
+
+
+class GetDbTests(TestCase):
+    def setUp(self):
+        arango.reset()
+        self.addCleanup(arango.reset)
+
+    @patch("roma.arango.ArangoClient")
+    def test_one_cached_handle_per_database_with_indexes_ensured_once(self, client_cls):
+        client_cls.return_value.db.side_effect = lambda name, **kw: MagicMock(name=name)
+        a = arango.get_db("rms")
+        self.assertIs(arango.get_db("rms"), a)
+        self.assertIsNot(arango.get_db("rld_kurdish"), a)
+        self.assertEqual(client_cls.return_value.db.call_count, 2)
+        self.assertEqual(a.collection.return_value.add_persistent_index.call_count, len(arango.STARTUP_INDEXES))
+
+    @patch("roma.arango.ArangoClient")
+    def test_failed_connection_is_not_cached(self, client_cls):
+        client_cls.return_value.db.side_effect = [Exception("down"), MagicMock()]
+        with self.assertRaises(Exception):
+            arango.get_db("rms")
+        self.assertIsNotNone(arango.get_db("rms"))

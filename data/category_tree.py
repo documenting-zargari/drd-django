@@ -9,14 +9,14 @@ every descendant, and copies of it drifted (see ``category_ops``); since
 still returns both arrays, computed.
 
 The whole tree is small (~3.6k nodes, ~20ms to load), so each process keeps
-one copy and reloads it only when the collection's revision changes (a ~2ms
+one copy per project database and reloads it only when the collection's revision changes (a ~2ms
 check). That also picks up writes made by other processes or pods. Call
 ``get_tree`` once per request/action and reuse the result.
 """
 
 _LOAD_AQL = "FOR c IN Categories RETURN {id: c.id, name: c.name, parent_id: c.parent_id, is_leaf: c.is_leaf}"
 
-_cache = (None, None)  # (collection revision, CategoryTree)
+_cache = {}  # database name -> (collection revision, CategoryTree)
 
 
 class CategoryTree:
@@ -69,11 +69,11 @@ class CategoryTree:
 
 
 def get_tree(db):
-    """The process-wide CategoryTree, reloaded if Categories changed."""
-    global _cache
+    """The process-wide CategoryTree of `db` (one per project database),
+    reloaded if its Categories changed."""
     revision = db.collection("Categories").revision()
-    cached_revision, tree = _cache
+    cached_revision, tree = _cache.get(db.name, (None, None))
     if tree is None or revision != cached_revision:
         tree = CategoryTree(db.aql.execute(_LOAD_AQL))
-        _cache = (revision, tree)
+        _cache[db.name] = (revision, tree)
     return tree

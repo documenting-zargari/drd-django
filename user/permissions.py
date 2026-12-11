@@ -2,7 +2,11 @@ from rest_framework.permissions import BasePermission, SAFE_METHODS
 
 
 def get_project_from_request(request):
-    """Extract project identifier from request. Defaults to 'rms'."""
+    """Slug of the request's project (set by ArangoDBMiddleware; the header
+    fallback serves requests built without the middleware, e.g. in tests)."""
+    project = getattr(request, "project", None)
+    if project is not None:
+        return project.slug
     return request.headers.get("X-Project", "rlb")
 
 

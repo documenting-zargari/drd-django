@@ -55,6 +55,7 @@ from data.serializers import (
     TranscriptionSerializer,
     ViewSerializer,
 )
+from projects.models import DEFAULT_PROJECT
 from roma.views import ArangoModelViewSet
 from user.permissions import CanEditSample, IsGlobalAdmin, IsGlobalOrProjectAdmin, IsProjectEditor
 
@@ -3926,7 +3927,15 @@ class BackupViewSet(ViewSet):
     permission_classes = [IsGlobalOrProjectAdmin]
     lookup_value_regex = r"[^/]+"
 
-    BACKUP_DIR = os.environ.get("BACKUP_DIR", os.path.join(settings.BASE_DIR, "backups"))
+    BACKUP_ROOT = os.environ.get("BACKUP_DIR", os.path.join(settings.BASE_DIR, "backups"))
+
+    @property
+    def BACKUP_DIR(self):
+        """The Romani project keeps the original backup folder; every other
+        project gets a sibling folder, so a backup can never be listed or
+        restored into the wrong project's database."""
+        slug = self.request.project.slug
+        return self.BACKUP_ROOT if slug == DEFAULT_PROJECT else f"{self.BACKUP_ROOT}-{slug}"
 
     def _arango_args(self):
         """Common arangodump/arangorestore connection arguments."""
@@ -3934,7 +3943,7 @@ class BackupViewSet(ViewSet):
             "--server.endpoint", settings.ARANGO_HOST.replace("http://", "tcp://").replace("https://", "ssl://"),
             "--server.username", settings.ARANGO_USERNAME.strip(),
             "--server.password", settings.ARANGO_PASSWORD,
-            "--server.database", settings.ARANGO_DB_NAME,
+            "--server.database", self.request.project.db_name,
         ]
 
     def _read_meta(self, backup_path):

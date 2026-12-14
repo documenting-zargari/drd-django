@@ -79,6 +79,12 @@ def get_db(name):
     return db
 
 
+def forget(name):
+    """Drop the cached handle for `name` (after its database was deleted)."""
+    with _lock:
+        _dbs.pop(name, None)
+
+
 def reset():
     """Forget all cached handles (tests)."""
     global _client

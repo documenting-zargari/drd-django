@@ -70,3 +70,17 @@ def provision(project, username=None, password=None, write=lambda line: None):
         categories.insert({"id": ROOT_CATEGORY_ID, "name": project.name, "parent_id": None})
         write(f"root category {ROOT_CATEGORY_ID} '{project.name}': created")
     return db
+
+
+def drop_database(project, username=None, password=None):
+    """Drop `project`'s database. Never the default (Romani) database."""
+    if not project.arango_db or project.arango_db == settings.ARANGO_DB_NAME:
+        raise ValueError("Refusing to drop the default database")
+    client = ArangoClient(hosts=settings.ARANGO_HOST)
+    sys_db = client.db(
+        "_system",
+        username=username or settings.ARANGO_USERNAME,
+        password=password if password is not None else settings.ARANGO_PASSWORD,
+    )
+    if sys_db.has_database(project.arango_db):
+        sys_db.delete_database(project.arango_db)

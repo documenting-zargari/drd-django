@@ -23,12 +23,14 @@ from rest_framework.response import Response
 from rest_framework.reverse import reverse
 
 import data.urls
+import projects.urls
 import user.urls
 from user.views import CustomObtainAuthToken, logout_view, users_export_view
 
 router = routers.DefaultRouter()
 router.registry.extend(data.urls.router.registry)
 router.registry.extend(user.urls.router.registry)
+router.registry.extend(projects.urls.router.registry)
 
 
 @api_view(["GET"])
@@ -46,6 +48,11 @@ def api_root(request, format=None):
     """
     return Response(
         {
+            "projects": {
+                "url": reverse("projects-list", request=request, format=format),
+                "description": "Language projects, one database each; send the slug as the X-Project header "
+                               "(or ?project=<slug>) to choose one. Default: rlb.",
+            },
             "categories": {
                 "url": reverse("categories-list", request=request, format=format),
                 "description": "Hierarchical categories/research-question tree (GET ?parent_id=<id> to list children)",

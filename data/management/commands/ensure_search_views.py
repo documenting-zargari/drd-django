@@ -87,6 +87,51 @@ def _link(collection, field_analyzers):
     }
 
 
+def ensure_search_views(db, dry_run=False, force=False, write=lambda line: None):
+    """Create/update the analyzers and views on `db`; `write` gets one line per step."""
+    prefix = "[dry-run] " if dry_run else ""
+
+    existing_analyzers = {a["name"].split("::")[-1] for a in db.analyzers()}
+    existing_views = {v["name"] for v in db.views()}
+
+    # --- analyzers -------------------------------------------------------
+    for name, (atype, props, features) in ANALYZERS.items():
+        present = name in existing_analyzers
+        if present and force:
+            write(f"{prefix}delete analyzer {name}")
+            if not dry_run:
+                db.delete_analyzer(name, force=True, ignore_missing=True)
+            present = False
+        if present:
+            write(f"  analyzer {name}: exists, left as-is")
+            continue
+        write(f"{prefix}create analyzer {name} ({atype})")
+        if not dry_run:
+            db.create_analyzer(name, atype, props, features)
+
+    # --- views ---------------------------------------------------------
+    for name, (collection, field_analyzers) in VIEWS.items():
+        props = {"links": _link(collection, field_analyzers)}
+        present = name in existing_views
+        if present and force:
+            write(f"{prefix}delete view {name}")
+            if not dry_run:
+                db.delete_view(name, ignore_missing=True)
+            present = False
+        if present:
+            write(
+                f"{prefix}update view {name} links -> {collection}"
+                f"({', '.join(f for f, a in field_analyzers.items() if a)}) "
+                f"[{', '.join(TOKEN_ANALYZERS)}]"
+            )
+            if not dry_run:
+                db.update_arangosearch_view(name, props)
+        else:
+            write(f"{prefix}create view {name}")
+            if not dry_run:
+                db.create_arangosearch_view(name, props)
+
+
 class Command(BaseCommand):
     help = "Create/update the ArangoSearch analyzers and views used by search and concordance."
 
@@ -104,50 +149,7 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options):
         dry_run = options["dry_run"]
-        force = options["force"]
-        db = Sample.db()
-
-        existing_analyzers = {a["name"].split("::")[-1] for a in db.analyzers()}
-        existing_views = {v["name"] for v in db.views()}
-
+        ensure_search_views(Sample.db(), dry_run=dry_run, force=options["force"], write=self.stdout.write)
         prefix = "[dry-run] " if dry_run else ""
-
-        # --- analyzers -------------------------------------------------------
-        for name, (atype, props, features) in ANALYZERS.items():
-            present = name in existing_analyzers
-            if present and force:
-                self.stdout.write(f"{prefix}delete analyzer {name}")
-                if not dry_run:
-                    db.delete_analyzer(name, force=True, ignore_missing=True)
-                present = False
-            if present:
-                self.stdout.write(f"  analyzer {name}: exists, left as-is")
-                continue
-            self.stdout.write(f"{prefix}create analyzer {name} ({atype})")
-            if not dry_run:
-                db.create_analyzer(name, atype, props, features)
-
-        # --- views ---------------------------------------------------------
-        for name, (collection, field_analyzers) in VIEWS.items():
-            props = {"links": _link(collection, field_analyzers)}
-            present = name in existing_views
-            if present and force:
-                self.stdout.write(f"{prefix}delete view {name}")
-                if not dry_run:
-                    db.delete_view(name, ignore_missing=True)
-                present = False
-            if present:
-                self.stdout.write(
-                    f"{prefix}update view {name} links -> {collection}"
-                    f"({', '.join(f for f, a in field_analyzers.items() if a)}) "
-                    f"[{', '.join(TOKEN_ANALYZERS)}]"
-                )
-                if not dry_run:
-                    db.update_arangosearch_view(name, props)
-            else:
-                self.stdout.write(f"{prefix}create view {name}")
-                if not dry_run:
-                    db.create_arangosearch_view(name, props)
-
         self.stdout.write("")
         self.stdout.write(self.style.SUCCESS(f"{prefix}search views ready"))

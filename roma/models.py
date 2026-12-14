@@ -1,6 +1,8 @@
 from arango import ArangoClient
 from django.conf import settings
 
+from roma.arango import current_db
+
 
 class ArangoModel:
     """Base class for ArangoDB models"""
@@ -16,7 +18,12 @@ class ArangoModel:
 
     @classmethod
     def db(cls):
-        """Connect to the Arango database"""
+        """The current request's project database; outside a request (management
+        commands) a fresh connection to settings.ARANGO_DB_NAME, without the
+        request timeout so long-running commands aren't cut off."""
+        db = current_db.get()
+        if db is not None:
+            return db
         client = ArangoClient(hosts=settings.ARANGO_HOST)
         return client.db(
             settings.ARANGO_DB_NAME,

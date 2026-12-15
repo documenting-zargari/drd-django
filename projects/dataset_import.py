@@ -25,48 +25,31 @@ From that it builds the whole project:
 import would write; `apply_plan` writes it.
 """
 
-import csv
-import io
-import re
 import uuid
 from collections import Counter, OrderedDict, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
-REQUIRED_COLUMNS = ("sample", "phrase_text", "phrase")
-OPTIONAL_COLUMNS = ("lat", "lon", "location", "tag")
+from projects.csv_check import (  # noqa: F401 (DatasetError re-exported)
+    DatasetError,
+    Problems,
+    check_rows,
+    read_csv,
+)
+
 ROOT_CATEGORY_ID = 1
-# Arango document keys: letters, digits and a few punctuation characters.
-_KEY_RE = re.compile(r"^[A-Za-z0-9_\-:.@()+,=;$!*'%]{1,200}$")
 TARGET_COLLECTIONS = ("Categories", "MasterPhrases", "Samples", "SamplePhrases")
 
 
-class DatasetError(ValueError):
-    """The upload can't be imported; `errors` lists why."""
-
-    def __init__(self, errors):
-        super().__init__("; ".join(errors))
-        self.errors = errors
-
-
-def read_csv(raw):
-    """Decode an uploaded CSV (UTF-8 with or without BOM, else cp1252 /
-    latin-1), sniff the delimiter, return (fieldnames, rows)."""
-    for encoding in ("utf-8-sig", "cp1252", "latin-1"):
-        try:
-            text = raw.decode(encoding)
-            break
-        except UnicodeDecodeError:
-            continue
-    try:
-        dialect = csv.Sniffer().sniff(text[:4096], delimiters=",;\t|")
-    except csv.Error:
-        dialect = csv.excel
-    reader = csv.DictReader(io.StringIO(text), dialect=dialect)
-    rows = list(reader)
-    fieldnames = [f.strip() for f in (reader.fieldnames or [])]
-    rows = [{(k or "").strip(): (v or "").strip() if isinstance(v, str) else "" for k, v in r.items()} for r in rows]
-    return fieldnames, rows
+def parse(raw, separator="-", visible=True, existing=None):
+    """Read, check and plan an upload in one go. Raises DatasetError with
+    row-by-row problems when the file has errors."""
+    existing = existing or Existing()
+    problems = Problems()
+    table = read_csv(raw, problems)
+    check_rows(table, problems, existing.samples)
+    problems.raise_if_errors()
+    return build_plan(table, problems, separator=separator, visible=visible, existing=existing)
 
 
 def _float(value):
@@ -169,97 +152,63 @@ def _category_tree(tags, separator, existing):
     return categories, updates, tag_ids
 
 
-def build_plan(fieldnames, rows, separator="-", visible=True, existing=None):
-    """Everything an upload of `rows` would write, plus warnings and stats.
-    `existing` (see load_existing) makes it an addition to a project that
-    has data. Raises DatasetError when the file can't be imported at all."""
+def build_plan(table, problems, separator="-", visible=True, existing=None):
+    """Everything an upload of the (already checked) `table` would write,
+    plus grouped warnings and stats. `existing` (see load_existing) makes it
+    an addition to a project that has data."""
     existing = existing or Existing()
-    missing = [c for c in REQUIRED_COLUMNS if c not in fieldnames]
-    if missing:
-        raise DatasetError([
-            f"Missing required column(s): {', '.join(missing)}. Found: {', '.join(fieldnames) or 'none'}. "
-            f"Expected: {', '.join(REQUIRED_COLUMNS + OPTIONAL_COLUMNS)}"
-        ])
-    if not rows:
-        raise DatasetError(["The file has no data rows."])
+    rows = [r for r in table.rows if not r.get("_duplicate")]
 
-    errors, warnings = [], []
-    bad_refs = sorted({r["sample"] for r in rows if not _KEY_RE.match(r.get("sample", ""))})
-    if bad_refs:
-        errors.append(
-            f"{len(bad_refs)} sample id(s) are empty or contain characters a key can't hold: "
-            + ", ".join(repr(s) for s in bad_refs[:10])
-        )
-    present = sorted({r["sample"] for r in rows} & existing.samples)
-    if present:
-        errors.append(
-            f"{len(present)} sample(s) are already in the project; remove them from the file "
-            f"(uploads only add new samples): " + ", ".join(present[:20])
-        )
-    if errors:
-        raise DatasetError(errors)
-
-    # Samples: first row wins; report conflicting metadata.
     samples = OrderedDict()
-    conflicts = set()
     for r in rows:
-        ref = r["sample"]
-        meta = (r.get("lat", ""), r.get("lon", ""), r.get("location", ""))
-        if ref not in samples:
-            samples[ref] = meta
-        elif samples[ref] != meta:
-            conflicts.add(ref)
-    if conflicts:
-        warnings.append(
-            f"{len(conflicts)} sample(s) have differing lat/lon/location across rows; the first row is used: "
-            + ", ".join(sorted(conflicts)[:10])
-        )
+        samples.setdefault(r["sample"], r)
     sample_docs = []
-    no_coords = []
-    for ref, (lat, lon, location) in samples.items():
-        lat_f, lon_f = _float(lat), _float(lon)
+    for ref, r in samples.items():
+        lat_f, lon_f = _float(r.get("lat")), _float(r.get("lon"))
+        location = r.get("location", "")
         doc = {
             "_key": ref, "sample_ref": ref, "location": location, "dialect_name": location,
             "visible": "Yes" if visible else "No", "migrant": "No", "source_type": "Dataset import",
         }
         if lat_f is not None and lon_f is not None:
             doc["coordinates"] = {"latitude": lat_f, "longitude": lon_f}
-        else:
-            no_coords.append(ref)
         sample_docs.append(doc)
-    if no_coords:
-        warnings.append(f"{len(no_coords)} sample(s) have no usable lat/lon and won't show on the map: "
-                        + ", ".join(no_coords[:10]))
 
     # Master phrases: (prompt, n-th occurrence within a sample).
     occurrence = Counter()
     row_master = []
     masters = OrderedDict()  # (text, n) -> set of tag strings
+    first_row = {}
     for r in rows:
         occurrence[(r["sample"], r["phrase_text"])] += 1
-        key = (r["phrase_text"], occurrence[(r["sample"], r["phrase_text"])])
+        n = occurrence[(r["sample"], r["phrase_text"])]
+        key = (r["phrase_text"], n)
         masters.setdefault(key, set()).add(r.get("tag", ""))
+        first_row.setdefault(key, r["_row"])
         row_master.append(key)
-    if any(not text for (text, _) in masters):
-        warnings.append("Some rows have an empty phrase_text; they are imported under an empty prompt.")
-    repeated = sorted({text for (text, n) in masters if n > 1})
-    if repeated:
-        warnings.append(
-            f"{len(repeated)} prompt(s) occur more than once in the same sample and become separate master "
-            f"phrases (numbered #2, #3...): " + ", ".join(repr(t) for t in repeated[:10])
-        )
-    mixed = sorted({text for (text, n), tags in masters.items() if len(tags) > 1})
-    if mixed:
-        warnings.append(
-            f"{len(mixed)} prompt(s) carry different tags in different rows; the master phrase gets all of them: "
-            + ", ".join(repr(t) for t in mixed[:10])
-        )
+        if n > 1:
+            problems.warn(
+                "prompt_repeated",
+                "The same prompt occurs more than once for a sample (with different answers). Each further "
+                "occurrence becomes its own prompt, numbered #2, #3 … If they are the same question, keep only "
+                "one row and put both answers in it.",
+                row=r["_row"], column="phrase_text", value=r["phrase_text"], note=f"sample {r['sample']}, #{n}",
+            )
+    for (text, n), tags in masters.items():
+        if len(tags) > 1:
+            problems.warn(
+                "prompt_mixed_tags",
+                "A prompt has different tags in different rows. It gets all of them; if that's not intended, "
+                "make the tag column the same in all its rows.",
+                row=first_row[(text, n)], column="tag", value=text,
+                note=" | ".join(sorted(t or "(empty)" for t in tags)),
+            )
 
     all_tags = sorted({t for tags in masters.values() for s in tags for t in _tags(s)})
     categories, category_updates, tag_ids = _category_tree(all_tags, separator, existing)
 
     master_docs, master_updates, ref_of = [], [], {}
-    untagged, matched, next_ref = 0, 0, existing.next_ref
+    matched, next_ref = 0, existing.next_ref
     for (text, n), tag_strings in masters.items():
         english = text if n == 1 else f"{text} #{n}"
         qids = sorted({tag_ids[t] for s in tag_strings for t in _tags(s)})
@@ -276,13 +225,13 @@ def build_plan(fieldnames, rows, separator="-", visible=True, existing=None):
         next_ref += 1
         ref_of[(text, n)] = ref
         if not qids:
-            untagged += 1
+            problems.warn("prompt_untagged",
+                          "These prompts have no tag, so they won't appear under any category. Add a tag if they "
+                          "should.", row=first_row[(text, n)], column="tag", value=english)
         master_docs.append({
             "_key": ref, "phrase_ref": ref, "english": english,
             "conjugated": False, "question_ids": qids, "category_ids": [],
         })
-    if untagged:
-        warnings.append(f"{untagged} new master phrase(s) have no tag and won't appear under any category.")
 
     phrase_docs, empty = [], 0
     for r, key in zip(rows, row_master):
@@ -295,8 +244,6 @@ def build_plan(fieldnames, rows, separator="-", visible=True, existing=None):
             "question_overrides": {"include": [], "exclude": []},
             "category_overrides": {"include": [], "exclude": []},
         })
-    if empty:
-        warnings.append(f"{empty} row(s) have an empty phrase and are skipped.")
 
     return {
         "categories": categories,
@@ -305,9 +252,9 @@ def build_plan(fieldnames, rows, separator="-", visible=True, existing=None):
         "master_updates": master_updates,
         "samples": sample_docs,
         "sample_phrases": phrase_docs,
-        "warnings": warnings,
+        "warnings": problems.warnings,
         "stats": {
-            "rows": len(rows),
+            "rows": len(table.rows),
             "samples": len(sample_docs),
             "categories": len(categories),
             "research_questions": sum(1 for c in categories if c["is_leaf"]),

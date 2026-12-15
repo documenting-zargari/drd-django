@@ -75,7 +75,7 @@ KURDISH_CSV = (
 
 
 def kurdish_plan(**kw):
-    return dataset_import.build_plan(*dataset_import.read_csv(KURDISH_CSV.encode()), **kw)
+    return dataset_import.parse(KURDISH_CSV.encode(), **kw)
 
 
 class DatasetPlanTests(TestCase):
@@ -104,15 +104,110 @@ class DatasetPlanTests(TestCase):
 
     def test_a_bare_prefix_tag_becomes_its_group(self):
         csv_text = "sample,tag,phrase_text,phrase\nA1,AC,x,1\nA1,AC-M,y,2\nA1,AC-T,z,3\n"
-        plan = dataset_import.build_plan(*dataset_import.read_csv(csv_text.encode()))
+        plan = dataset_import.parse(csv_text.encode())
         roots = dataset_import.category_outline(plan)
         self.assertEqual([(n["name"], n["tag"], len(n["children"])) for n in roots], [("AC", "AC", 2)])
 
-    def test_missing_columns_and_bad_sample_ids_are_errors(self):
-        with self.assertRaises(dataset_import.DatasetError):
-            dataset_import.build_plan(["sample", "phrase"], [{"sample": "a", "phrase": "b"}])
-        with self.assertRaises(dataset_import.DatasetError):
-            dataset_import.build_plan(*dataset_import.read_csv(b"sample,phrase_text,phrase\nK 1,a,b\n"))
+
+
+class CsvProblemTests(TestCase):
+    """A mistake in the file is reported with the spreadsheet row, the column,
+    the value and what to do, so it can be found and fixed."""
+
+    HEADER = "sample,lat,lon,location,tag,phrase_text,phrase\n"
+
+    def problems(self, text, header=None, raw=None):
+        try:
+            plan = dataset_import.parse(raw if raw is not None else ((self.HEADER if header is None else header) + text).encode())
+        except dataset_import.DatasetError as e:
+            return {g["code"]: g for g in e.errors}, {g["code"]: g for g in e.warnings}
+        return {}, {g["code"]: g for g in plan["warnings"]}
+
+    def item(self, group, i=0):
+        it = group["items"][i]
+        return it["row"], it["column"], it["value"]
+
+    def test_excel_and_empty_files_get_a_clear_instruction(self):
+        errors, _ = self.problems("", raw=b"PK\x03\x04rest-of-zip")
+        self.assertIn("Save As", errors["file"]["message"])
+        errors, _ = self.problems("", raw=b"")
+        self.assertIn("empty", errors["file"]["message"])
+        errors, _ = self.problems("", raw=self.HEADER.encode())
+        self.assertIn("no data rows", errors["file"]["message"])
+
+    def test_missing_column_suggests_the_misspelt_one(self):
+        errors, _ = self.problems("K1,x,y\n", header="sampel,phrase_text,phrase\n")
+        item = errors["header_missing"]["items"][0]
+        self.assertEqual((item["row"], item["column"]), (1, "sample"))
+        self.assertIn("sampel", item["note"])
+
+    def test_header_names_are_forgiving_about_case_and_spaces(self):
+        errors, warnings = self.problems("K1,x,y,\n", header="Sample,Phrase Text,PHRASE,Notes\n")
+        self.assertEqual(errors, {})
+        self.assertEqual(self.item(warnings["header_unknown"]), (1, "notes", None))
+
+    def test_duplicate_header_is_an_error(self):
+        errors, _ = self.problems("K1,x,y,z\n", header="sample,phrase_text,phrase,phrase\n")
+        self.assertEqual(errors["header_duplicate"]["items"][0]["note"], "columns 3, 4")
+
+    def test_row_with_an_unquoted_comma_is_located(self):
+        errors, _ = self.problems("K1,37.1,42.6,Zakho,lexicon,sheep,pez\nK2,37,1,42.6,Duhok,lexicon,sheep,pez\n")
+        self.assertEqual(errors["row_width"]["items"][0]["row"], 3)
+        self.assertEqual(errors["row_width"]["items"][0]["note"], "8 values")
+
+    def test_row_numbers_count_blank_lines_and_multi_line_cells(self):
+        text = 'K1,,,Zakho,lexicon,"a\nlong prompt",pez\n\nK2,,,Duhok,lexicon,,ajal\n'
+        errors, _ = self.problems(text)
+        self.assertEqual(self.item(errors["prompt_empty"]), (5, "phrase_text", "ajal"))
+
+    def test_sample_id_problems(self):
+        errors, _ = self.problems(",,,Zakho,lexicon,sheep,pez\nK 2,,,Duhok,lexicon,sheep,pez\n")
+        self.assertEqual(self.item(errors["sample_empty"]), (2, "sample", None))
+        self.assertEqual(self.item(errors["sample_chars"]), (3, "sample", "K 2"))
+        self.assertEqual(errors["sample_chars"]["items"][0]["note"], "space")
+
+    def test_coordinate_problems(self):
+        errors, _ = self.problems(
+            "K1,37,14,42.6,Zakho,lexicon,sheep,pez\n".replace("37,14", '"37,14"')
+            + "K2,137.1,42.6,Duhok,lexicon,sheep,pez\n"
+            + "K3,37.2,,Akre,lexicon,sheep,pez\n"
+            + "K4,latitude,longitude,Amedi,lexicon,sheep,pez\n"
+        )
+        self.assertEqual(self.item(errors["coord_number"]), (2, "lat", "37,14"))
+        self.assertIn("decimal separator", errors["coord_number"]["items"][0]["note"])
+        self.assertIn("text instead of a number", errors["coord_number"]["items"][1]["note"])
+        self.assertEqual(self.item(errors["coord_range"]), (3, "lat", "137.1"))
+        self.assertEqual(self.item(errors["coord_half"]), (4, "lon", "37.2"))
+
+    def test_a_sample_with_two_different_locations_points_at_both_rows(self):
+        errors, _ = self.problems("K1,37.1,42.6,Zakho,lexicon,sheep,pez\nK1,37.1,42.6,Zaxo,lexicon,water,av\n")
+        item = errors["sample_inconsistent"]["items"][0]
+        self.assertEqual((item["row"], item["column"], item["value"]), (3, "location", "Zaxo"))
+        self.assertIn("row 2 has 'Zakho'", item["note"])
+
+    def test_warnings_come_with_errors_so_everything_is_fixed_in_one_go(self):
+        errors, warnings = self.problems("K1,,,Zakho,lexicon,sheep,\n,,,Zakho,lexicon,water,av\n")
+        self.assertIn("sample_empty", errors)
+        self.assertEqual(self.item(warnings["answer_empty"]), (2, "phrase", "sheep"))
+
+    def test_garbled_text_and_wrong_encoding_are_warned_about(self):
+        _, warnings = self.problems("K1,,,Zakho,lexicon,water,Ã©v\n")
+        self.assertEqual(self.item(warnings["mojibake"]), (2, "phrase", "Ã©v"))
+        _, warnings = self.problems("", raw=(self.HEADER + "K1,,,Zakho,lexicon,water,\xeav\n").encode("cp1252"))
+        self.assertIn("encoding", warnings)
+
+    def test_exact_duplicate_rows_are_imported_once(self):
+        _, warnings = self.problems("K1,,,Zakho,lexicon,sheep,pez\nK1,,,Zakho,lexicon,sheep,pez\n")
+        self.assertEqual(warnings["row_duplicate"]["items"][0]["note"], "same as row 2")
+        plan = dataset_import.parse((self.HEADER + "K1,,,Zakho,lexicon,sheep,pez\nK1,,,Zakho,lexicon,sheep,pez\n").encode())
+        self.assertEqual(plan["stats"]["sample_phrases"], 1)
+        self.assertEqual(plan["stats"]["master_phrases"], 1)
+
+    def test_systematic_mistakes_are_capped_but_counted(self):
+        text = "".join(f"K{i},abc,42,X,lexicon,p{i},a\n" for i in range(100))
+        errors, _ = self.problems(text)
+        group = errors["coord_number"]
+        self.assertEqual((group["count"], len(group["items"]), group["more"]), (100, 25, 75))
 
 
 class DatasetAddTests(TestCase):
@@ -138,7 +233,7 @@ class DatasetAddTests(TestCase):
                     "K003,1,2,Erbil,lexicon,animal,heywan\n"
                     "K003,1,2,Erbil,phon-pharyngeal,bread,nan\n"
                     "K003,1,2,Erbil,lexicon,sheep,pez\n")
-        plan = dataset_import.build_plan(*dataset_import.read_csv(csv_text.encode()), existing=ex)
+        plan = dataset_import.parse(csv_text.encode(), existing=ex)
         self.assertEqual([s["sample_ref"] for s in plan["samples"]], ["K003"])
         # "animal" and "sheep" exist; only "bread" is new and numbered after them.
         self.assertEqual([(m["phrase_ref"], m["english"]) for m in plan["master_phrases"]], [("5", "bread")])
@@ -155,8 +250,10 @@ class DatasetAddTests(TestCase):
     def test_samples_already_present_are_refused(self):
         ex, _ = self.existing()
         with self.assertRaises(dataset_import.DatasetError) as ctx:
-            dataset_import.build_plan(*dataset_import.read_csv(KURDISH_CSV.encode()), existing=ex)
-        self.assertIn("already in the project", ctx.exception.errors[0])
+            dataset_import.parse(KURDISH_CSV.encode(), existing=ex)
+        [group] = ctx.exception.errors
+        self.assertEqual(group["code"], "sample_exists")
+        self.assertEqual([(i["row"], i["value"]) for i in group["items"]], [(2, "K001"), (5, "K002")])
 
 
 @patch("roma.middleware.arangodb_middleware.arango.get_db", return_value=MagicMock())
@@ -236,7 +333,7 @@ class ProjectAdminApiTests(TestCase):
         self.client.force_authenticate(self.admin)
         response = self._upload(dry_run="true")
         self.assertEqual(response.status_code, 400)
-        self.assertIn("K001", response.json()["errors"][0])
+        self.assertEqual(response.json()["errors"][0]["items"][0]["value"], "K001")
         apply.assert_not_called()
 
     @patch("projects.views.project_counts",

@@ -160,21 +160,15 @@ class ProjectViewSet(viewsets.ModelViewSet):
         if not upload:
             return Response({"error": "A CSV file is required"}, status=status.HTTP_400_BAD_REQUEST)
 
-        separator = request.data.get("separator", "-")
-        try:
-            fieldnames, rows = dataset_import.read_csv(upload.read())
-        except Exception as e:
-            return Response({"errors": [f"Could not read the CSV: {e}"]}, status=status.HTTP_400_BAD_REQUEST)
-
         db = arango.get_db(project.db_name)
         existing = dataset_import.load_existing(db)
         try:
-            plan = dataset_import.build_plan(
-                fieldnames, rows, separator=separator, visible=_flag(request.data.get("visible", "true")),
-                existing=existing,
+            plan = dataset_import.parse(
+                upload.read(), separator=request.data.get("separator", "-"),
+                visible=_flag(request.data.get("visible", "true")), existing=existing,
             )
         except dataset_import.DatasetError as e:
-            return Response({"errors": e.errors}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({"errors": e.errors, "warnings": e.warnings}, status=status.HTTP_400_BAD_REQUEST)
         preview = {
             "mode": "add" if existing.samples or existing.masters else "initial",
             "stats": plan["stats"],
@@ -189,6 +183,7 @@ class ProjectViewSet(viewsets.ModelViewSet):
             batch_id = dataset_import.apply_plan(db, plan, username=request.user.username)
         except Exception as e:
             logger.exception("Dataset import into %s failed", project.db_name)
-            return Response({"errors": [f"Import failed and was rolled back: {e}"]},
+            return Response({"errors": [{"code": "write", "message": f"Import failed and was rolled back: {e}",
+                                         "count": 1, "items": [], "more": 0}]},
                             status=status.HTTP_500_INTERNAL_SERVER_ERROR)
         return Response(dict(preview, batch_id=batch_id, dry_run=False), status=status.HTTP_201_CREATED)

@@ -198,8 +198,8 @@ def build_plan(table, problems, separator="-", visible=True, existing=None):
             if n > 1:
                 problems.warn(
                     "prompt_repeated",
-                    "The same prompt occurs more than once for a sample (with different answers). Each further "
-                    "occurrence becomes its own prompt, numbered #2, #3 … If they are different questionnaire "
+                    "The same phrase text occurs more than once for a sample (with different phrases). Each further "
+                    "occurrence becomes its own master phrase, numbered #2, #3 … If they are different questionnaire "
                     "items, add a phrase_ref column with their numbers; if they are the same question, keep only "
                     "one row.",
                     row=r["_row"], column="phrase_text", value=r["phrase_text"], note=f"sample {r['sample']}, #{n}",
@@ -211,7 +211,7 @@ def build_plan(table, problems, separator="-", visible=True, existing=None):
         if len(tags) > 1:
             problems.warn(
                 "prompt_mixed_tags",
-                "A prompt has different tags in different rows. It gets all of them; if that's not intended, "
+                "A master phrase has different tags in different rows. It gets all of them; if that's not intended, "
                 "make the tag column the same in all its rows.",
                 row=first_row[key], column="tag", value=english_of[key],
                 note=" | ".join(sorted(t or "(empty)" for t in tags)),
@@ -244,7 +244,7 @@ def build_plan(table, problems, separator="-", visible=True, existing=None):
         ref_of[key] = ref
         if not qids:
             problems.warn("prompt_untagged",
-                          "These prompts have no tag, so they won't appear under any category. Add a tag if they "
+                          "These master phrases have no tag, so they won't appear under any category. Add a tag if they "
                           "should.", row=first_row[key], column="tag", value=english)
         master_docs.append({
             "_key": ref, "phrase_ref": ref, "english": english,

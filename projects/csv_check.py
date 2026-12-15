@@ -244,11 +244,11 @@ def check_rows(table, problems, existing_samples=frozenset(), existing_refs=None
 
         if not r.get("phrase_text", ""):
             problems.error("prompt_empty",
-                           "The prompt (phrase_text) is empty. Every row needs the prompt that was asked, e.g. "
-                           "the English sentence.", row=n, column="phrase_text", value=_clip(r.get("phrase", "")),
-                           note="the answer in this row")
+                           "The phrase text (phrase_text) is empty. Every row needs the master phrase that was asked, "
+                           "e.g. the English sentence.", row=n, column="phrase_text", value=_clip(r.get("phrase", "")),
+                           note="the phrase in this row")
         if not r.get("phrase", ""):
-            problems.warn("answer_empty", "These rows have no answer (phrase) and are skipped.",
+            problems.warn("answer_empty", "These rows have no phrase (the phrase column is empty) and are skipped.",
                           row=n, column="phrase", value=r.get("phrase_text", ""))
 
         for text_col in ("phrase_text", "phrase", "location", "tag"):
@@ -357,8 +357,8 @@ def _check_phrase_refs(rows, problems, existing_ref):
             if prompt != first_prompt and (ref, prompt) not in reported:
                 reported.add((ref, prompt))
                 problems.error("ref_conflict",
-                               "One phrase number is used for different prompts. A number must always stand for "
-                               "the same prompt; correct the number or the prompt.",
+                               "One phrase number is used for different master phrases. A number must always stand "
+                               "for the same master phrase; correct the number or the phrase text.",
                                row=n, column="phrase_ref", value=ref,
                                note=f"here '{_clip(prompt, 40)}', row {first_row} has '{_clip(first_prompt, 40)}'")
         else:
@@ -372,7 +372,7 @@ def _check_phrase_refs(rows, problems, existing_ref):
                 in_sample[(sample, ref)] = (r.get("phrase", ""), n)
             elif seen[0] != r.get("phrase", ""):
                 problems.error("ref_twice_in_sample",
-                               "A sample has two different answers for the same phrase number. Keep one row, "
+                               "A sample has two different phrases for the same phrase number. Keep one row, "
                                "or give the second its own number.",
                                row=n, column="phrase_ref", value=ref,
                                note=f"sample {sample}; row {seen[1]} has '{_clip(seen[0], 40)}'")
@@ -380,8 +380,8 @@ def _check_phrase_refs(rows, problems, existing_ref):
     for ref, (prompt, n) in prompt_of.items():
         if ref in existing_ref and existing_ref[ref] != prompt:
             problems.error("ref_exists_other",
-                           "This phrase number already exists in the project for a different prompt. Use the "
-                           "project's prompt text, or another number.",
+                           "This phrase number already exists in the project for a different master phrase. Use "
+                           "the project's phrase text, or another number.",
                            row=n, column="phrase_ref", value=ref,
                            note=f"here '{_clip(prompt, 40)}', project has '{_clip(existing_ref[ref], 40)}'")
     for prompt, refs in refs_of.items():
@@ -390,14 +390,14 @@ def _check_phrase_refs(rows, problems, existing_ref):
             for ref, n in refs.items():
                 if ref not in known:
                     problems.error("prompt_exists_other_ref",
-                                   "This prompt already exists in the project under another phrase number. Use "
+                                   "This master phrase already exists in the project under another number. Use "
                                    "the project's number for it.",
                                    row=n, column="phrase_ref", value=ref,
                                    note=f"'{_clip(prompt, 40)}' is number {', '.join(sorted(known))} in the project")
         if len(refs) > 1:
             listed = ", ".join(f"{ref} (row {row})" for ref, row in refs.items())
             problems.warn("prompt_multi_ref",
-                          "The same prompt appears under different phrase numbers. That is fine if they are "
+                          "The same phrase text appears under different phrase numbers. That is fine if they are "
                           "different questionnaire items with the same text; if it is a typo, correct the number.",
                           row=next(iter(refs.values())), column="phrase_ref", value=_clip(prompt, 60), note=listed)
 
@@ -410,7 +410,7 @@ def _check_duplicates(rows, problems):
             continue
         if key in seen:
             problems.warn("row_duplicate",
-                          "These rows repeat an earlier row (same sample, prompt and answer) and are imported "
+                          "These rows repeat an earlier row (same sample, phrase text and phrase) and are imported "
                           "only once. Delete them if they are copies by mistake.",
                           row=r["_row"], value=_clip(r.get("phrase", "")), note=f"same as row {seen[key]}")
             r["_duplicate"] = True

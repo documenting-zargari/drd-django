@@ -39,6 +39,11 @@ def _is_admin_of(user, slug):
     )
 
 
+def project_counts(project):
+    db = arango.get_db(project.db_name)
+    return {name: db.collection(name).count() for name in dataset_import.TARGET_COLLECTIONS}
+
+
 def _flag(value):
     return str(value).lower() in ("1", "true", "yes", "on")
 
@@ -53,8 +58,10 @@ class ProjectViewSet(viewsets.ModelViewSet):
     - POST   /projects/                       create a project and its database (global admin)
     - PATCH  /projects/<slug>/                edit name, description, visibility... (global admin)
     - DELETE /projects/<slug>/?confirm=<slug> drop a project and its database (global admin; never rlb)
-    - POST   /projects/<slug>/import-dataset/ first load from one long-format CSV (project admin);
-                                              dry_run=true returns the preview only
+    - GET    /projects/<slug>/summary/        what the project holds (project admin)
+    - POST   /projects/<slug>/import-dataset/ load samples from one long-format CSV (project admin):
+                                              the first upload creates everything, later ones add
+                                              new samples; dry_run=true returns the preview only
     """
 
     serializer_class = ProjectSerializer
@@ -124,6 +131,21 @@ class ProjectViewSet(viewsets.ModelViewSet):
         arango.forget(project.db_name)
         return Response(status=status.HTTP_204_NO_CONTENT)
 
+    @action(detail=True, methods=["get"])
+    def summary(self, request, slug=None):
+        project = Project.objects.filter(slug=slug).first()
+        if project is None:
+            return Response({"error": f"Unknown project '{slug}'"}, status=status.HTTP_404_NOT_FOUND)
+        if not _is_admin_of(request.user, project.slug):
+            return Response({"error": "Project admin access required"}, status=status.HTTP_403_FORBIDDEN)
+        counts = project_counts(project)
+        roles = UserProjectRole.objects.filter(project=project.slug)
+        return Response({
+            "counts": counts,
+            "has_data": bool(counts["Samples"] or counts["MasterPhrases"]),
+            "users": sorted(roles.values_list("user__username", flat=True)),
+        })
+
     @action(detail=True, methods=["post"], url_path="import-dataset")
     def import_dataset(self, request, slug=None):
         project = Project.objects.filter(slug=slug).first()
@@ -141,32 +163,28 @@ class ProjectViewSet(viewsets.ModelViewSet):
         separator = request.data.get("separator", "-")
         try:
             fieldnames, rows = dataset_import.read_csv(upload.read())
-            plan = dataset_import.build_plan(
-                fieldnames, rows, separator=separator, visible=_flag(request.data.get("visible", "true")),
-            )
-        except dataset_import.DatasetError as e:
-            return Response({"errors": e.errors}, status=status.HTTP_400_BAD_REQUEST)
         except Exception as e:
             return Response({"errors": [f"Could not read the CSV: {e}"]}, status=status.HTTP_400_BAD_REQUEST)
 
         db = arango.get_db(project.db_name)
-        existing = dataset_import.existing_data(db)
+        existing = dataset_import.load_existing(db)
+        try:
+            plan = dataset_import.build_plan(
+                fieldnames, rows, separator=separator, visible=_flag(request.data.get("visible", "true")),
+                existing=existing,
+            )
+        except dataset_import.DatasetError as e:
+            return Response({"errors": e.errors}, status=status.HTTP_400_BAD_REQUEST)
         preview = {
+            "mode": "add" if existing.samples or existing.masters else "initial",
             "stats": plan["stats"],
             "warnings": plan["warnings"],
-            "categories": dataset_import.category_outline(plan),
+            "categories": dataset_import.category_outline(plan, existing),
             "samples": [s["sample_ref"] for s in plan["samples"]],
             "master_phrases": [m["english"] for m in plan["master_phrases"][:50]],
-            "existing": existing,
         }
         if _flag(request.data.get("dry_run")):
             return Response(dict(preview, dry_run=True))
-        if existing:
-            return Response(
-                dict(preview, errors=["The project already has data. A dataset import is only for the first "
-                                      "load; delete and re-create the project to start over."]),
-                status=status.HTTP_409_CONFLICT,
-            )
         try:
             batch_id = dataset_import.apply_plan(db, plan, username=request.user.username)
         except Exception as e:

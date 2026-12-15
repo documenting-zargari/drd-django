@@ -115,6 +115,50 @@ class DatasetPlanTests(TestCase):
             dataset_import.build_plan(*dataset_import.read_csv(b"sample,phrase_text,phrase\nK 1,a,b\n"))
 
 
+class DatasetAddTests(TestCase):
+    """A later upload adds samples to a project that already has data."""
+
+    def existing(self):
+        first = kurdish_plan()
+        ex = dataset_import.Existing(samples={"K001", "K002"})
+        for m in first["master_phrases"]:
+            ex.masters[m["english"]] = {"phrase_ref": m["phrase_ref"], "question_ids": m["question_ids"]}
+        for c in first["categories"]:
+            if c.get("tag"):
+                ex.tags[c["tag"]] = c["id"]
+            if c["parent_id"] == dataset_import.ROOT_CATEGORY_ID:
+                ex.groups[c["name"]] = {"id": c["id"], "is_leaf": c["is_leaf"]}
+        ex.next_category_id = max(c["id"] for c in first["categories"]) + 1
+        ex.next_ref = len(first["master_phrases"]) + 1
+        return ex, first
+
+    def test_reuses_prompts_and_tags_and_adds_only_whats_new(self):
+        ex, first = self.existing()
+        csv_text = ("sample,lat,lon,location,tag,phrase_text,phrase\n"
+                    "K003,1,2,Erbil,lexicon,animal,heywan\n"
+                    "K003,1,2,Erbil,phon-pharyngeal,bread,nan\n"
+                    "K003,1,2,Erbil,lexicon,sheep,pez\n")
+        plan = dataset_import.build_plan(*dataset_import.read_csv(csv_text.encode()), existing=ex)
+        self.assertEqual([s["sample_ref"] for s in plan["samples"]], ["K003"])
+        # "animal" and "sheep" exist; only "bread" is new and numbered after them.
+        self.assertEqual([(m["phrase_ref"], m["english"]) for m in plan["master_phrases"]], [("5", "bread")])
+        self.assertEqual(plan["stats"]["matched_master_phrases"], 2)
+        # The new tag goes under the existing "phon" group; "lexicon" is reused.
+        self.assertEqual([(c["name"], c["parent_id"]) for c in plan["categories"]],
+                         [("pharyngeal", ex.groups["phon"]["id"])])
+        outline = dataset_import.category_outline(plan, ex)
+        self.assertEqual(outline[0]["under"], "phon")
+        # "sheep" gains the lexicon question it didn't have before.
+        self.assertEqual([u["phrase_ref"] for u in plan["master_updates"]], ["4"])
+        self.assertEqual({p["_key"] for p in plan["sample_phrases"]}, {"K003_1", "K003_5", "K003_4"})
+
+    def test_samples_already_present_are_refused(self):
+        ex, _ = self.existing()
+        with self.assertRaises(dataset_import.DatasetError) as ctx:
+            dataset_import.build_plan(*dataset_import.read_csv(KURDISH_CSV.encode()), existing=ex)
+        self.assertIn("already in the project", ctx.exception.errors[0])
+
+
 @patch("roma.middleware.arangodb_middleware.arango.get_db", return_value=MagicMock())
 class ProjectAdminApiTests(TestCase):
     def setUp(self):
@@ -172,24 +216,39 @@ class ProjectAdminApiTests(TestCase):
         return self.client.post("/projects/kurdish/import-dataset/", dict(data, file=f), format="multipart")
 
     @patch("projects.views.dataset_import.apply_plan", return_value="b1")
-    @patch("projects.views.dataset_import.existing_data", return_value={})
+    @patch("projects.views.dataset_import.load_existing", return_value=dataset_import.Existing())
     @patch("projects.views.arango.get_db")
     def test_dry_run_previews_without_writing(self, get_db, existing, apply, _):
         self.client.force_authenticate(self.admin)
         response = self._upload(dry_run="true")
         self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()["mode"], "initial")
         self.assertEqual(response.json()["stats"]["master_phrases"], 4)
         apply.assert_not_called()
         self.assertEqual(self._upload().status_code, 201)
         apply.assert_called_once()
 
     @patch("projects.views.dataset_import.apply_plan")
-    @patch("projects.views.dataset_import.existing_data", return_value={"Samples": 3})
+    @patch("projects.views.dataset_import.load_existing",
+           return_value=dataset_import.Existing(samples={"K001"}, masters={"animal": {"phrase_ref": "1", "question_ids": []}}))
     @patch("projects.views.arango.get_db")
-    def test_import_refuses_a_project_that_has_data(self, get_db, existing, apply, _):
+    def test_upload_refuses_samples_the_project_already_has(self, get_db, existing, apply, _):
         self.client.force_authenticate(self.admin)
-        self.assertEqual(self._upload().status_code, 409)
+        response = self._upload(dry_run="true")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("K001", response.json()["errors"][0])
         apply.assert_not_called()
+
+    @patch("projects.views.project_counts",
+           return_value={"Categories": 1, "MasterPhrases": 0, "Samples": 0, "SamplePhrases": 0})
+    def test_summary_lists_counts_and_members(self, counts, _):
+        UserProjectRole.objects.create(user=self.editor, project="kurdish", role="editor")
+        self.client.force_authenticate(self.admin)
+        body = self.client.get("/projects/kurdish/summary/").json()
+        self.assertEqual(body["users"], ["ed"])
+        self.assertFalse(body["has_data"])
+        self.client.force_authenticate(self.editor)
+        self.assertEqual(self.client.get("/projects/kurdish/summary/").status_code, 403)
 
     def test_import_needs_project_admin_and_is_not_for_romani(self, _):
         self.client.force_authenticate(self.editor)

@@ -1,6 +1,7 @@
 """
-First load of a language project from one long-format CSV: one row per
-(sample, prompt) answer, e.g. the Kurdish and Arabic dialect files:
+Load a language project from one long-format CSV, one row per (sample,
+prompt) answer, e.g. the Kurdish and Arabic dialect files. The first upload
+creates everything; later uploads add new samples (see `Existing`).
 
     sample,lat,lon,location,tag,phrase_text,phrase
     K001,37.1,42.6,Zakho,"pos-pron,verb-past-tr",I saw them,min ew dîtin
@@ -29,6 +30,7 @@ import io
 import re
 import uuid
 from collections import Counter, OrderedDict, defaultdict
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 REQUIRED_COLUMNS = ("sample", "phrase_text", "phrase")
@@ -78,51 +80,100 @@ def _tags(value):
     return [t.strip() for t in (value or "").split(",") if t.strip()]
 
 
-def _category_tree(tags, separator):
-    """Category docs for the given tags: [{id, name, parent_id, is_leaf}],
-    plus {tag: category id}."""
+@dataclass
+class Existing:
+    """What a project already holds, so an upload adds to it instead of
+    duplicating: prompts are matched by their English text, tags by the
+    `tag` stored on each category, and samples already present are refused."""
+
+    samples: set = field(default_factory=set)
+    masters: dict = field(default_factory=dict)  # english -> {"phrase_ref", "question_ids"}
+    tags: dict = field(default_factory=dict)  # tag -> category id
+    groups: dict = field(default_factory=dict)  # top-level category name -> {"id", "is_leaf"}
+    next_category_id: int = ROOT_CATEGORY_ID + 1
+    next_ref: int = 1
+
+
+def load_existing(db):
+    ex = Existing()
+    ex.samples = set(db.aql.execute("FOR s IN Samples RETURN s.sample_ref"))
+    for m in db.aql.execute("FOR m IN MasterPhrases RETURN {e: m.english, r: m.phrase_ref, q: m.question_ids}"):
+        ex.masters.setdefault(m["e"] or "", {"phrase_ref": m["r"], "question_ids": m["q"] or []})
+        if str(m["r"]).isdigit():
+            ex.next_ref = max(ex.next_ref, int(m["r"]) + 1)
+    for c in db.aql.execute("FOR c IN Categories RETURN {id: c.id, name: c.name, p: c.parent_id, "
+                            "tag: c.tag, leaf: c.is_leaf}"):
+        ex.next_category_id = max(ex.next_category_id, (c["id"] or 0) + 1)
+        if c["tag"]:
+            ex.tags[c["tag"]] = c["id"]
+        if c["p"] == ROOT_CATEGORY_ID:
+            ex.groups.setdefault(c["name"], {"id": c["id"], "is_leaf": bool(c["leaf"])})
+    return ex
+
+
+def _category_tree(tags, separator, existing):
+    """New category docs for the tags the project doesn't have yet, updates
+    to existing ones, and {tag: category id} for all `tags`.
+
+    Tags sharing a prefix are grouped under a category named after it; a
+    prefix used by only one tag isn't a group (the tag is kept whole). A new
+    tag whose prefix is an existing top-level category goes under it."""
+    tag_ids = {t: existing.tags[t] for t in tags if t in existing.tags}
     by_prefix = defaultdict(list)
+    categories, updates, next_id = [], [], existing.next_category_id
+    under_existing = []
     for tag in tags:
+        if tag in existing.tags:
+            continue
         if separator and separator in tag:
             prefix, rest = tag.split(separator, 1)
             if prefix and rest:
-                by_prefix[prefix].append(tag)
+                if prefix in existing.groups:
+                    under_existing.append((tag, existing.groups[prefix]["id"], rest))
+                else:
+                    by_prefix[prefix].append(tag)
                 continue
         by_prefix[None].append(tag)
 
-    categories, tag_ids, next_id = [], {}, ROOT_CATEGORY_ID + 1
-    # A prefix used by only one tag isn't a group: keep that tag whole.
+    def add(name, parent_id, is_leaf, tag=None):
+        nonlocal next_id
+        doc = {"id": next_id, "name": name, "parent_id": parent_id, "is_leaf": is_leaf}
+        if tag:
+            doc["tag"] = tag
+            tag_ids[tag] = next_id
+        categories.append(doc)
+        next_id += 1
+        return doc["id"]
+
+    for tag, parent_id, rest in sorted(under_existing):
+        add(rest, parent_id, True, tag)
+
     groups = sorted(p for p, ts in by_prefix.items() if p is not None and len(ts) > 1)
     top_level = sorted(by_prefix[None] + [ts[0] for p, ts in by_prefix.items() if p is not None and len(ts) == 1])
-
     for prefix in groups:
-        parent_id = next_id
-        next_id += 1
-        group = {"id": parent_id, "name": prefix, "parent_id": ROOT_CATEGORY_ID, "is_leaf": False}
-        if prefix in top_level:
-            # The bare prefix is a tag too ("AC" next to "AC-M"): the group
-            # itself is that research question.
+        # The bare prefix is a tag too ("AC" next to "AC-M"): the group itself
+        # is that research question.
+        bare = prefix in top_level
+        if bare:
             top_level.remove(prefix)
-            group.update(is_leaf=True, tag=prefix)
-            tag_ids[prefix] = parent_id
-        categories.append(group)
+        parent_id = add(prefix, ROOT_CATEGORY_ID, bare, prefix if bare else None)
         for tag in sorted(by_prefix[prefix]):
-            categories.append({
-                "id": next_id, "name": tag.split(separator, 1)[1], "parent_id": parent_id,
-                "is_leaf": True, "tag": tag,
-            })
-            tag_ids[tag] = next_id
-            next_id += 1
+            add(tag.split(separator, 1)[1], parent_id, True, tag)
     for tag in top_level:
-        categories.append({"id": next_id, "name": tag, "parent_id": ROOT_CATEGORY_ID, "is_leaf": True, "tag": tag})
-        tag_ids[tag] = next_id
-        next_id += 1
-    return categories, tag_ids
+        group = existing.groups.get(tag)
+        if group:  # an existing group of that name becomes this question
+            tag_ids[tag] = group["id"]
+            updates.append({"id": group["id"], "is_leaf": True, "tag": tag})
+        else:
+            add(tag, ROOT_CATEGORY_ID, True, tag)
+    return categories, updates, tag_ids
 
 
-def build_plan(fieldnames, rows, separator="-", visible=True):
-    """Everything an import of `rows` would write, plus warnings and stats.
-    Raises DatasetError when the file can't be imported at all."""
+def build_plan(fieldnames, rows, separator="-", visible=True, existing=None):
+    """Everything an upload of `rows` would write, plus warnings and stats.
+    `existing` (see load_existing) makes it an addition to a project that
+    has data. Raises DatasetError when the file can't be imported at all."""
+    existing = existing or Existing()
     missing = [c for c in REQUIRED_COLUMNS if c not in fieldnames]
     if missing:
         raise DatasetError([
@@ -138,6 +189,12 @@ def build_plan(fieldnames, rows, separator="-", visible=True):
         errors.append(
             f"{len(bad_refs)} sample id(s) are empty or contain characters a key can't hold: "
             + ", ".join(repr(s) for s in bad_refs[:10])
+        )
+    present = sorted({r["sample"] for r in rows} & existing.samples)
+    if present:
+        errors.append(
+            f"{len(present)} sample(s) are already in the project; remove them from the file "
+            f"(uploads only add new samples): " + ", ".join(present[:20])
         )
     if errors:
         raise DatasetError(errors)
@@ -183,8 +240,7 @@ def build_plan(fieldnames, rows, separator="-", visible=True):
         key = (r["phrase_text"], occurrence[(r["sample"], r["phrase_text"])])
         masters.setdefault(key, set()).add(r.get("tag", ""))
         row_master.append(key)
-    empty_prompt = sum(1 for (text, _) in masters if not text)
-    if empty_prompt:
+    if any(not text for (text, _) in masters):
         warnings.append("Some rows have an empty phrase_text; they are imported under an empty prompt.")
     repeated = sorted({text for (text, n) in masters if n > 1})
     if repeated:
@@ -200,22 +256,33 @@ def build_plan(fieldnames, rows, separator="-", visible=True):
         )
 
     all_tags = sorted({t for tags in masters.values() for s in tags for t in _tags(s)})
-    categories, tag_ids = _category_tree(all_tags, separator)
+    categories, category_updates, tag_ids = _category_tree(all_tags, separator, existing)
 
-    master_docs, ref_of = [], {}
-    untagged = 0
-    for i, ((text, n), tag_strings) in enumerate(masters.items(), start=1):
-        ref = str(i)
-        ref_of[(text, n)] = ref
+    master_docs, master_updates, ref_of = [], [], {}
+    untagged, matched, next_ref = 0, 0, existing.next_ref
+    for (text, n), tag_strings in masters.items():
+        english = text if n == 1 else f"{text} #{n}"
         qids = sorted({tag_ids[t] for s in tag_strings for t in _tags(s)})
+        old = existing.masters.get(english)
+        if old:
+            matched += 1
+            ref_of[(text, n)] = old["phrase_ref"]
+            merged = sorted(set(old["question_ids"]) | set(qids))
+            if merged != sorted(old["question_ids"]):
+                master_updates.append({"phrase_ref": old["phrase_ref"], "question_ids": merged,
+                                       "previous": old["question_ids"]})
+            continue
+        ref = str(next_ref)
+        next_ref += 1
+        ref_of[(text, n)] = ref
         if not qids:
             untagged += 1
         master_docs.append({
-            "_key": ref, "phrase_ref": ref, "english": text if n == 1 else f"{text} #{n}",
+            "_key": ref, "phrase_ref": ref, "english": english,
             "conjugated": False, "question_ids": qids, "category_ids": [],
         })
     if untagged:
-        warnings.append(f"{untagged} master phrase(s) have no tag and won't appear under any category.")
+        warnings.append(f"{untagged} new master phrase(s) have no tag and won't appear under any category.")
 
     phrase_docs, empty = [], 0
     for r, key in zip(rows, row_master):
@@ -233,7 +300,9 @@ def build_plan(fieldnames, rows, separator="-", visible=True):
 
     return {
         "categories": categories,
+        "category_updates": category_updates,
         "master_phrases": master_docs,
+        "master_updates": master_updates,
         "samples": sample_docs,
         "sample_phrases": phrase_docs,
         "warnings": warnings,
@@ -243,19 +312,27 @@ def build_plan(fieldnames, rows, separator="-", visible=True):
             "categories": len(categories),
             "research_questions": sum(1 for c in categories if c["is_leaf"]),
             "master_phrases": len(master_docs),
+            "matched_master_phrases": matched,
             "sample_phrases": len(phrase_docs),
             "skipped_empty": empty,
         },
     }
 
 
-def category_outline(plan):
-    """The planned category tree as nested {name, tag, children} for a preview."""
-    nodes = {c["id"]: {"name": c["name"], "tag": c.get("tag"), "children": []} for c in plan["categories"]}
+def category_outline(plan, existing=None):
+    """The new categories as nested {name, tag, under, children} for a
+    preview; `under` names the existing parent a new branch is added to."""
+    parents = {g["id"]: name for name, g in (existing.groups if existing else {}).items()}
+    nodes = {c["id"]: {"name": c["name"], "tag": c.get("tag"), "under": None, "children": []}
+             for c in plan["categories"]}
     roots = []
     for c in plan["categories"]:
         parent = nodes.get(c["parent_id"])
-        (parent["children"] if parent else roots).append(nodes[c["id"]])
+        if parent:
+            parent["children"].append(nodes[c["id"]])
+        else:
+            nodes[c["id"]]["under"] = parents.get(c["parent_id"])
+            roots.append(nodes[c["id"]])
     return roots
 
 
@@ -274,14 +351,16 @@ def existing_data(db):
 
 def apply_plan(db, plan, username=""):
     """Write the plan. Every new document carries the batch id; on a failed
-    write everything of this batch is removed again."""
+    write everything of this batch is removed and updated documents are
+    restored."""
     batch_id = str(uuid.uuid4())
     writes = (
-        ("Categories", [{k: v for k, v in c.items() if k != "tag"} for c in plan["categories"]]),
+        ("Categories", plan["categories"]),
         ("MasterPhrases", plan["master_phrases"]),
         ("Samples", plan["samples"]),
         ("SamplePhrases", plan["sample_phrases"]),
     )
+    done_updates = []
     try:
         for name, docs in writes:
             stamped = [dict(d, import_batch_id=batch_id) for d in docs]
@@ -290,7 +369,15 @@ def apply_plan(db, plan, username=""):
                 failed = [r for r in result if isinstance(r, Exception)]
                 if failed:
                     raise failed[0]
+        for u in plan.get("master_updates", []):
+            _set_question_ids(db, u["phrase_ref"], u["question_ids"])
+            done_updates.append(u)
+        for u in plan.get("category_updates", []):
+            db.aql.execute("FOR c IN Categories FILTER c.id == @id UPDATE c WITH {is_leaf: true, tag: @tag} "
+                           "IN Categories", bind_vars={"id": u["id"], "tag": u["tag"]})
     except Exception:
+        for u in done_updates:
+            _set_question_ids(db, u["phrase_ref"], u["previous"])
         remove_batch(db, batch_id)
         raise
 
@@ -304,6 +391,11 @@ def apply_plan(db, plan, username=""):
         "rolled_back": False,
     })
     return batch_id
+
+
+def _set_question_ids(db, phrase_ref, question_ids):
+    db.aql.execute("FOR m IN MasterPhrases FILTER m.phrase_ref == @r UPDATE m WITH {question_ids: @q} "
+                   "IN MasterPhrases", bind_vars={"r": phrase_ref, "q": question_ids})
 
 
 def remove_batch(db, batch_id):

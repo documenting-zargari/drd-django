@@ -47,7 +47,8 @@ def parse(raw, separator="-", visible=True, existing=None):
     existing = existing or Existing()
     problems = Problems()
     table = read_csv(raw, problems)
-    check_rows(table, problems, existing.samples)
+    check_rows(table, problems, existing.samples,
+               {ref: m["english"] for ref, m in existing.by_ref.items()})
     problems.raise_if_errors()
     return build_plan(table, problems, separator=separator, visible=visible, existing=existing)
 
@@ -70,7 +71,8 @@ class Existing:
     `tag` stored on each category, and samples already present are refused."""
 
     samples: set = field(default_factory=set)
-    masters: dict = field(default_factory=dict)  # english -> {"phrase_ref", "question_ids"}
+    masters: dict = field(default_factory=dict)  # english -> {"phrase_ref", "question_ids"} (first by text)
+    by_ref: dict = field(default_factory=dict)  # phrase_ref -> {"phrase_ref", "english", "question_ids"}
     tags: dict = field(default_factory=dict)  # tag -> category id
     groups: dict = field(default_factory=dict)  # top-level category name -> {"id", "is_leaf"}
     next_category_id: int = ROOT_CATEGORY_ID + 1
@@ -81,7 +83,9 @@ def load_existing(db):
     ex = Existing()
     ex.samples = set(db.aql.execute("FOR s IN Samples RETURN s.sample_ref"))
     for m in db.aql.execute("FOR m IN MasterPhrases RETURN {e: m.english, r: m.phrase_ref, q: m.question_ids}"):
-        ex.masters.setdefault(m["e"] or "", {"phrase_ref": m["r"], "question_ids": m["q"] or []})
+        entry = {"phrase_ref": m["r"], "english": m["e"] or "", "question_ids": m["q"] or []}
+        ex.by_ref[m["r"]] = entry
+        ex.masters.setdefault(entry["english"], entry)
         if str(m["r"]).isdigit():
             ex.next_ref = max(ex.next_ref, int(m["r"]) + 1)
     for c in db.aql.execute("FOR c IN Categories RETURN {id: c.id, name: c.name, p: c.parent_id, "
@@ -174,33 +178,42 @@ def build_plan(table, problems, separator="-", visible=True, existing=None):
             doc["coordinates"] = {"latitude": lat_f, "longitude": lon_f}
         sample_docs.append(doc)
 
-    # Master phrases: (prompt, n-th occurrence within a sample).
+    # Master phrases. With a phrase_ref column the file numbers them itself;
+    # otherwise one per prompt, numbered here, where a prompt repeated within
+    # a sample is a further item ("text #2").
+    explicit = "phrase_ref" in table.columns
     occurrence = Counter()
     row_master = []
-    masters = OrderedDict()  # (text, n) -> set of tag strings
-    first_row = {}
+    masters = OrderedDict()  # key -> set of tag strings
+    first_row, english_of = {}, {}
     for r in rows:
-        occurrence[(r["sample"], r["phrase_text"])] += 1
-        n = occurrence[(r["sample"], r["phrase_text"])]
-        key = (r["phrase_text"], n)
+        if explicit:
+            key = ("ref", r["phrase_ref"])
+            english_of.setdefault(key, r["phrase_text"])
+        else:
+            occurrence[(r["sample"], r["phrase_text"])] += 1
+            n = occurrence[(r["sample"], r["phrase_text"])]
+            key = (r["phrase_text"], n)
+            english_of.setdefault(key, r["phrase_text"] if n == 1 else f"{r['phrase_text']} #{n}")
+            if n > 1:
+                problems.warn(
+                    "prompt_repeated",
+                    "The same prompt occurs more than once for a sample (with different answers). Each further "
+                    "occurrence becomes its own prompt, numbered #2, #3 … If they are different questionnaire "
+                    "items, add a phrase_ref column with their numbers; if they are the same question, keep only "
+                    "one row.",
+                    row=r["_row"], column="phrase_text", value=r["phrase_text"], note=f"sample {r['sample']}, #{n}",
+                )
         masters.setdefault(key, set()).add(r.get("tag", ""))
         first_row.setdefault(key, r["_row"])
         row_master.append(key)
-        if n > 1:
-            problems.warn(
-                "prompt_repeated",
-                "The same prompt occurs more than once for a sample (with different answers). Each further "
-                "occurrence becomes its own prompt, numbered #2, #3 … If they are the same question, keep only "
-                "one row and put both answers in it.",
-                row=r["_row"], column="phrase_text", value=r["phrase_text"], note=f"sample {r['sample']}, #{n}",
-            )
-    for (text, n), tags in masters.items():
+    for key, tags in masters.items():
         if len(tags) > 1:
             problems.warn(
                 "prompt_mixed_tags",
                 "A prompt has different tags in different rows. It gets all of them; if that's not intended, "
                 "make the tag column the same in all its rows.",
-                row=first_row[(text, n)], column="tag", value=text,
+                row=first_row[key], column="tag", value=english_of[key],
                 note=" | ".join(sorted(t or "(empty)" for t in tags)),
             )
 
@@ -209,25 +222,30 @@ def build_plan(table, problems, separator="-", visible=True, existing=None):
 
     master_docs, master_updates, ref_of = [], [], {}
     matched, next_ref = 0, existing.next_ref
-    for (text, n), tag_strings in masters.items():
-        english = text if n == 1 else f"{text} #{n}"
+    by_ref = existing.by_ref or {m["phrase_ref"]: m for m in existing.masters.values()}
+    for key, tag_strings in masters.items():
+        english = english_of[key]
         qids = sorted({tag_ids[t] for s in tag_strings for t in _tags(s)})
-        old = existing.masters.get(english)
+        # The checks guarantee a given number matches the project's prompt.
+        old = by_ref.get(key[1]) if explicit else existing.masters.get(english)
         if old:
             matched += 1
-            ref_of[(text, n)] = old["phrase_ref"]
+            ref_of[key] = old["phrase_ref"]
             merged = sorted(set(old["question_ids"]) | set(qids))
             if merged != sorted(old["question_ids"]):
                 master_updates.append({"phrase_ref": old["phrase_ref"], "question_ids": merged,
                                        "previous": old["question_ids"]})
             continue
-        ref = str(next_ref)
-        next_ref += 1
-        ref_of[(text, n)] = ref
+        if explicit:
+            ref = key[1]
+        else:
+            ref = str(next_ref)
+            next_ref += 1
+        ref_of[key] = ref
         if not qids:
             problems.warn("prompt_untagged",
                           "These prompts have no tag, so they won't appear under any category. Add a tag if they "
-                          "should.", row=first_row[(text, n)], column="tag", value=english)
+                          "should.", row=first_row[key], column="tag", value=english)
         master_docs.append({
             "_key": ref, "phrase_ref": ref, "english": english,
             "conjugated": False, "question_ids": qids, "category_ids": [],

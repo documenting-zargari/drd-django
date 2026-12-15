@@ -210,6 +210,78 @@ class CsvProblemTests(TestCase):
         self.assertEqual((group["count"], len(group["items"]), group["more"]), (100, 25, 75))
 
 
+class PhraseRefTests(TestCase):
+    """The optional phrase_ref column: the file numbers its prompts itself."""
+
+    HEADER = "sample,phrase_ref,tag,phrase_text,phrase\n"
+
+    def run_check(self, text, existing=None):
+        try:
+            plan = dataset_import.parse((self.HEADER + text).encode(), existing=existing)
+        except dataset_import.DatasetError as e:
+            return None, {g["code"]: g for g in e.errors}, {g["code"]: g for g in e.warnings}
+        return plan, {}, {g["code"]: g for g in plan["warnings"]}
+
+    def test_given_numbers_are_used(self):
+        plan, errors, _ = self.run_check("K1,12,lexicon,sheep,pez\nK1,7a,lexicon,water,av\nK2,12,lexicon,sheep,mi\n")
+        self.assertEqual(errors, {})
+        self.assertEqual([(m["phrase_ref"], m["english"]) for m in plan["master_phrases"]],
+                         [("12", "sheep"), ("7a", "water")])
+        self.assertEqual({p["_key"] for p in plan["sample_phrases"]}, {"K1_12", "K1_7a", "K2_12"})
+
+    def test_two_items_with_the_same_text_keep_their_own_numbers(self):
+        plan, errors, warnings = self.run_check("K1,57,pos,I saw them,min ew dîtin\nK1,58,pos,I saw them,min wan dît\n")
+        self.assertEqual(errors, {})
+        self.assertEqual([(m["phrase_ref"], m["english"]) for m in plan["master_phrases"]],
+                         [("57", "I saw them"), ("58", "I saw them")])
+        self.assertNotIn("prompt_repeated", warnings)
+        self.assertEqual(warnings["prompt_multi_ref"]["items"][0]["note"], "57 (row 2), 58 (row 3)")
+
+    def test_one_number_for_two_prompts_is_an_error(self):
+        _, errors, _ = self.run_check("K1,12,lexicon,sheep,pez\nK2,12,lexicon,water,av\n")
+        item = errors["ref_conflict"]["items"][0]
+        self.assertEqual((item["row"], item["value"]), (3, "12"))
+        self.assertIn("row 2 has 'sheep'", item["note"])
+
+    def test_missing_and_invalid_numbers(self):
+        _, errors, _ = self.run_check("K1,,lexicon,sheep,pez\nK1,1 2,lexicon,water,av\n")
+        self.assertEqual(errors["ref_missing"]["items"][0]["row"], 2)
+        self.assertEqual(errors["ref_chars"]["items"][0]["note"], "space")
+
+    def test_two_answers_for_one_number_in_a_sample(self):
+        _, errors, _ = self.run_check("K1,12,lexicon,sheep,pez\nK1,12,lexicon,sheep,mi\n")
+        self.assertIn("row 2 has 'pez'", errors["ref_twice_in_sample"]["items"][0]["note"])
+        # The same answer twice is just a duplicate row.
+        _, errors, warnings = self.run_check("K1,12,lexicon,sheep,pez\nK1,12,lexicon,sheep,pez\n")
+        self.assertEqual(errors, {})
+        self.assertIn("row_duplicate", warnings)
+
+    def existing(self):
+        ex = dataset_import.Existing(samples={"K1"})
+        for ref, english in (("12", "sheep"), ("57", "I saw them"), ("58", "I saw them")):
+            entry = {"phrase_ref": ref, "english": english, "question_ids": []}
+            ex.by_ref[ref] = entry
+            ex.masters.setdefault(english, entry)
+        return ex
+
+    def test_adding_reuses_numbers_and_checks_them_against_the_project(self):
+        plan, errors, _ = self.run_check("K2,12,lexicon,sheep,mi\nK2,58,pos,I saw them,min dît\nK2,99,lexicon,bread,nan\n",
+                                         existing=self.existing())
+        self.assertEqual(errors, {})
+        self.assertEqual([m["phrase_ref"] for m in plan["master_phrases"]], ["99"])
+        self.assertEqual(plan["stats"]["matched_master_phrases"], 2)
+        self.assertEqual({p["_key"] for p in plan["sample_phrases"]}, {"K2_12", "K2_58", "K2_99"})
+
+    def test_adding_with_a_conflicting_number_or_prompt(self):
+        _, errors, _ = self.run_check("K2,12,lexicon,water,av\nK2,13,lexicon,sheep,mi\n", existing=self.existing())
+        self.assertIn("project has 'sheep'", errors["ref_exists_other"]["items"][0]["note"])
+        self.assertIn("is number 12 in the project", errors["prompt_exists_other_ref"]["items"][0]["note"])
+
+    def test_without_the_column_numbering_stays_automatic(self):
+        plan = dataset_import.parse(b"sample,phrase_text,phrase\nK1,sheep,pez\nK1,water,av\n")
+        self.assertEqual([m["phrase_ref"] for m in plan["master_phrases"]], ["1", "2"])
+
+
 class DatasetAddTests(TestCase):
     """A later upload adds samples to a project that already has data."""
 

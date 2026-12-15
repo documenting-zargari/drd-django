@@ -2037,7 +2037,8 @@ class SampleViewSet(ArangoModelViewSet):
     @action(detail=False, methods=["get"], url_path="with-transcriptions")
     def with_transcriptions(self, request):
         """
-        Get all sample references that have transcriptions with counts.
+        Get all sample references that have transcriptions with counts
+        (only samples the user may see).
 
         Example:
         - /samples/with-transcriptions/ - List samples with transcription counts
@@ -2056,8 +2057,11 @@ class SampleViewSet(ArangoModelViewSet):
         if not db:
             return Response({"error": "Database not available"}, status=500)
 
+        # Only samples the user may see, like /transcriptions/search/ (so a
+        # total shown before a search matches what the search covers).
         aql_query = """
         FOR transcription IN Transcriptions
+            FILTER transcription.sample IN @visible
             COLLECT sample = transcription.sample WITH COUNT INTO count
             SORT sample ASC
             RETURN {
@@ -2067,7 +2071,7 @@ class SampleViewSet(ArangoModelViewSet):
         """
 
         try:
-            cursor = db.aql.execute(aql_query)
+            cursor = db.aql.execute(aql_query, bind_vars={"visible": _visible_sample_refs(db, request.user)})
             return Response([result for result in cursor])
         except Exception as e:
             return Response({"error": f"Query failed: {str(e)}"}, status=500)

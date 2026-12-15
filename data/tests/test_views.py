@@ -104,6 +104,32 @@ class SampleViewSetQuerysetTests(SimpleTestCase):
         self.assertIn("HIDDEN-01", refs)
 
 
+class SamplesWithTranscriptionsTests(SimpleTestCase):
+    """The per-sample connected speech counts (shown as a total before a
+    search) cover only samples the user may see, like the search itself."""
+
+    def _visible_bind(self, user):
+        from data.views import SampleViewSet
+        vs = SampleViewSet()
+        req = _drf_request(user, path="/samples/with-transcriptions/")
+        db = MagicMock()
+        db.aql.execute.side_effect = lambda q, bind_vars=None, **kw: iter(
+            [] if "Transcriptions" in q else (["AL-001"] if "visible == 'Yes'" in q else ["AL-001", "HIDDEN-01"])
+        )
+        req.arangodb = db
+        vs.request = req
+        vs.with_transcriptions(req)
+        counts_call = next(c for c in db.aql.execute.call_args_list if "Transcriptions" in c.args[0])
+        return counts_call.kwargs["bind_vars"]["visible"]
+
+    def test_anonymous_counts_only_visible_samples(self):
+        self.assertEqual(self._visible_bind(AnonymousUser()), ["AL-001"])
+
+    def test_admin_showing_hidden_samples_counts_all(self):
+        admin = _mock_user(is_admin=True, show_hidden=True)
+        self.assertEqual(self._visible_bind(admin), ["AL-001", "HIDDEN-01"])
+
+
 class AnswerIncludeHiddenTests(SimpleTestCase):
     """Unit test AnswerViewSet.include_hidden()."""
 

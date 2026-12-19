@@ -10,11 +10,14 @@ From that it builds the whole project:
 
 - Samples        one per `sample` (coordinates from lat/lon, `location`,
                  and the optional ISO alpha-2 `country_code` for the flag)
-- Categories     from the comma-separated `tag`s. Tags sharing a prefix
-                 ("phon-velar", "phon-lateral") are grouped under a parent
-                 category named after the prefix ("phon"); a tag without a
-                 shared prefix is a top-level category. Every tag category is
-                 a research question (is_leaf).
+- Categories     from the comma-separated `tag`s, split into levels at the
+                 separator, to any depth. Tags sharing a start ("phon-velar",
+                 "phon-lateral") are grouped under a parent category named
+                 after it ("phon"); "SR-LOC-H-A" and "SR-LOC-V-C" become
+                 SR › LOC › H-A and SR › LOC › V-C. A start used by only one
+                 tag isn't a group (the rest of the tag stays in its name),
+                 and a level with a single sub-group is folded into it. Every
+                 tag category is a research question (is_leaf).
 - MasterPhrases  one per distinct `phrase_text` (the English prompt), linked
                  to its tags' categories via question_ids. When a sample has
                  the same prompt more than once, the second occurrence is a
@@ -76,7 +79,7 @@ class Existing:
     masters: dict = field(default_factory=dict)  # english -> {"phrase_ref", "question_ids"} (first by text)
     by_ref: dict = field(default_factory=dict)  # phrase_ref -> {"phrase_ref", "english", "question_ids"}
     tags: dict = field(default_factory=dict)  # tag -> category id
-    groups: dict = field(default_factory=dict)  # top-level category name -> {"id", "is_leaf"}
+    categories: dict = field(default_factory=dict)  # id -> {"name", "parent_id", "is_leaf", "tag"}
     next_category_id: int = ROOT_CATEGORY_ID + 1
     next_ref: int = 1
 
@@ -95,34 +98,41 @@ def load_existing(db):
         ex.next_category_id = max(ex.next_category_id, (c["id"] or 0) + 1)
         if c["tag"]:
             ex.tags[c["tag"]] = c["id"]
-        if c["p"] == ROOT_CATEGORY_ID:
-            ex.groups.setdefault(c["name"], {"id": c["id"], "is_leaf": bool(c["leaf"])})
+        if c["id"] != ROOT_CATEGORY_ID:
+            ex.categories[c["id"]] = {"name": c["name"] or "", "parent_id": c["p"],
+                                      "is_leaf": bool(c["leaf"]), "tag": c["tag"]}
     return ex
+
+
+def _path_name(categories, cid):
+    """'Semantic Role › Location' for an existing category id."""
+    names = []
+    while cid in categories:
+        names.append(categories[cid]["name"])
+        cid = categories[cid]["parent_id"]
+    return " › ".join(reversed(names))
 
 
 def _category_tree(tags, separator, existing):
     """New category docs for the tags the project doesn't have yet, updates
     to existing ones, and {tag: category id} for all `tags`.
 
-    Tags sharing a prefix are grouped under a category named after it; a
-    prefix used by only one tag isn't a group (the tag is kept whole). A new
-    tag whose prefix is an existing top-level category goes under it."""
+    Each tag is split into levels at `separator` and placed level by level:
+    - a start shared by two or more tags becomes a group category; a tag that
+      is itself such a start ("AC" next to "AC-M", "AC-T") is that group;
+    - a start used by a single tag isn't a group: the tag becomes one
+      category named after the rest of it ("pos-pron" stays whole);
+    - a group with no tag of its own whose tags all continue the same way is
+      folded into that next level ("Form I: Verb inflection" as one level
+      rather than Form I › Verb inflection with nothing else under Form I);
+    - a level matching an existing category (by name, including folded
+      names) is that category, so later uploads add to the same tree."""
     tag_ids = {t: existing.tags[t] for t in tags if t in existing.tags}
-    by_prefix = defaultdict(list)
     categories, updates, next_id = [], [], existing.next_category_id
-    under_existing = []
-    for tag in tags:
-        if tag in existing.tags:
-            continue
-        if separator and separator in tag:
-            prefix, rest = tag.split(separator, 1)
-            if prefix and rest:
-                if prefix in existing.groups:
-                    under_existing.append((tag, existing.groups[prefix]["id"], rest))
-                else:
-                    by_prefix[prefix].append(tag)
-                continue
-        by_prefix[None].append(tag)
+
+    children_of = defaultdict(dict)  # existing parent id -> {name: id}
+    for cid, c in existing.categories.items():
+        children_of[c["parent_id"]][c["name"]] = cid
 
     def add(name, parent_id, is_leaf, tag=None):
         nonlocal next_id
@@ -134,27 +144,54 @@ def _category_tree(tags, separator, existing):
         next_id += 1
         return doc["id"]
 
-    for tag, parent_id, rest in sorted(under_existing):
-        add(rest, parent_id, True, tag)
+    def levels(tag):
+        parts = tag.split(separator) if separator else [tag]
+        return parts if all(parts) else [tag]  # "a--b", "-a": not split
 
-    groups = sorted(p for p, ts in by_prefix.items() if p is not None and len(ts) > 1)
-    top_level = sorted(by_prefix[None] + [ts[0] for p, ts in by_prefix.items() if p is not None and len(ts) == 1])
-    for prefix in groups:
-        # The bare prefix is a tag too ("AC" next to "AC-M"): the group itself
-        # is that research question.
-        bare = prefix in top_level
-        if bare:
-            top_level.remove(prefix)
-        parent_id = add(prefix, ROOT_CATEGORY_ID, bare, prefix if bare else None)
-        for tag in sorted(by_prefix[prefix]):
-            add(tag.split(separator, 1)[1], parent_id, True, tag)
-    for tag in top_level:
-        group = existing.groups.get(tag)
-        if group:  # an existing group of that name becomes this question
-            tag_ids[tag] = group["id"]
-            updates.append({"id": group["id"], "is_leaf": True, "tag": tag})
-        else:
-            add(tag, ROOT_CATEGORY_ID, True, tag)
+    def place(parent_id, items):
+        """items: [(levels, tag)] to put under parent_id; levels non-empty."""
+        # Levels that are an existing category go into it.
+        rest = []
+        into_existing = defaultdict(list)
+        known = children_of.get(parent_id, {})
+        for lv, tag in items:
+            match = max((n for n in known if lv[:len(levels(n))] == levels(n)),
+                        key=lambda n: len(levels(n)), default=None)
+            if match is None:
+                rest.append((lv, tag))
+            else:
+                into_existing[match].append((lv[len(levels(match)):], tag))
+        for name in sorted(into_existing):
+            cid = known[name]
+            deeper = []
+            for lv, tag in into_existing[name]:
+                if lv:
+                    deeper.append((lv, tag))
+                else:  # the tag is the existing category: make it a question
+                    tag_ids[tag] = cid
+                    if not existing.categories[cid]["tag"]:
+                        updates.append({"id": cid, "is_leaf": True, "tag": tag})
+            if deeper:
+                place(cid, deeper)
+
+        by_head = defaultdict(list)
+        for lv, tag in rest:
+            by_head[lv[0]].append((lv, tag))
+        for head in sorted(by_head):
+            group = by_head[head]
+            own = next((tag for lv, tag in group if len(lv) == 1), None)
+            deeper = [(lv[1:], tag) for lv, tag in group if len(lv) > 1]
+            if len(deeper) < 2:
+                if own:
+                    add(head, parent_id, True, own)
+                for lv, tag in deeper:  # a start used once: keep the rest whole
+                    add(separator.join([head] + lv), parent_id, True, tag)
+            elif not own and len({lv[0] for lv, _ in deeper}) == 1:
+                place(parent_id, [([separator.join([head, lv[0]])] + lv[1:], tag) for lv, tag in deeper])
+            else:
+                place(add(head, parent_id, bool(own), own), deeper)
+
+    place(ROOT_CATEGORY_ID, [(levels(t), t) for t in tags if t not in existing.tags])
     return categories, updates, tag_ids
 
 
@@ -292,7 +329,7 @@ def build_plan(table, problems, separator="-", visible=True, existing=None):
 def category_outline(plan, existing=None):
     """The new categories as nested {name, tag, under, children} for a
     preview; `under` names the existing parent a new branch is added to."""
-    parents = {g["id"]: name for name, g in (existing.groups if existing else {}).items()}
+    known = existing.categories if existing else {}
     nodes = {c["id"]: {"name": c["name"], "tag": c.get("tag"), "under": None, "children": []}
              for c in plan["categories"]}
     roots = []
@@ -301,7 +338,7 @@ def category_outline(plan, existing=None):
         if parent:
             parent["children"].append(nodes[c["id"]])
         else:
-            nodes[c["id"]]["under"] = parents.get(c["parent_id"])
+            nodes[c["id"]]["under"] = _path_name(known, c["parent_id"]) or None
             roots.append(nodes[c["id"]])
     return roots
 

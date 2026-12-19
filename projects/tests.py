@@ -119,6 +119,49 @@ class DatasetPlanTests(TestCase):
 
 
 
+DEEP_CSV = (
+    "sample,tag,phrase_text,phrase\n"
+    "A1,SR-LOC-V-C,on,1\nA1,SR-LOC-V-S,over,2\nA1,SR-LOC-H-A,in front,3\n"
+    "A1,SR-TEMP-E,extent,4\nA1,SR-TEMP-D,distance,5\nA1,SR-BEN,for,6\n"
+    "A1,VD-1-VI-IM,goes,7\nA1,VD-1-VI-PT,went,8\nA1,VD-AP,passive,9\n"
+)
+
+
+class DeepCategoryTests(TestCase):
+    """Tags are split into levels at the separator, to any depth."""
+
+    def outline(self, csv_text, separator="-"):
+        def walk(n):
+            return {n["name"] + ("*" if n["tag"] else ""): [walk(c) for c in n["children"]]} if n["children"] \
+                else n["name"] + ("*" if n["tag"] else "")
+        return [walk(n) for n in dataset_import.category_outline(
+            dataset_import.parse(csv_text.encode(), separator=separator))]
+
+    def test_tags_nest_to_any_depth(self):
+        # (* = research question.) LOC-H has a single tag, so "H-A" stays whole;
+        # VD-1 has only VD-1-VI under it, so the two levels fold into "1-VI".
+        self.assertEqual(self.outline(DEEP_CSV), [
+            {"SR": ["BEN*", {"LOC": ["H-A*", {"V": ["C*", "S*"]}]}, {"TEMP": ["D*", "E*"]}]},
+            {"VD": [{"1-VI": ["IM*", "PT*"]}, "AP*"]},
+        ])
+
+    def test_a_tag_that_is_a_group_at_depth_is_a_question(self):
+        self.assertEqual(self.outline("sample,tag,phrase_text,phrase\nA,X-Y,a,1\nA,X-Y-1,b,2\nA,X-Y-2,c,3\n"),
+                         [{"X-Y*": ["1*", "2*"]}])
+
+    def test_multi_character_separator_and_expanded_names(self):
+        csv_text = ('sample,tag,phrase_text,phrase\n'
+                    'A,"Semantic Role: Location: Vertical: on (contact),Semantic Role: Location: Proximate",a,1\n'
+                    'A,"Semantic Role: Benefactive,Copula",b,2\n')
+        self.assertEqual(self.outline(csv_text, separator=": "), [
+            "Copula*", {"Semantic Role": ["Benefactive*", {"Location": ["Proximate*", "Vertical: on (contact)*"]}]},
+        ])
+
+    def test_no_separator_means_no_grouping(self):
+        self.assertEqual(self.outline("sample,tag,phrase_text,phrase\nA,a-b,x,1\nA,a-c,y,2\n", separator=""),
+                         ["a-b*", "a-c*"])
+
+
 class CsvProblemTests(TestCase):
     """A mistake in the file is reported with the spreadsheet row, the column,
     the value and what to do, so it can be found and fixed."""
@@ -310,8 +353,8 @@ class DatasetAddTests(TestCase):
         for c in first["categories"]:
             if c.get("tag"):
                 ex.tags[c["tag"]] = c["id"]
-            if c["parent_id"] == dataset_import.ROOT_CATEGORY_ID:
-                ex.groups[c["name"]] = {"id": c["id"], "is_leaf": c["is_leaf"]}
+            ex.categories[c["id"]] = {"name": c["name"], "parent_id": c["parent_id"],
+                                      "is_leaf": c["is_leaf"], "tag": c.get("tag")}
         ex.next_category_id = max(c["id"] for c in first["categories"]) + 1
         ex.next_ref = len(first["master_phrases"]) + 1
         return ex, first
@@ -329,12 +372,32 @@ class DatasetAddTests(TestCase):
         self.assertEqual(plan["stats"]["matched_master_phrases"], 2)
         # The new tag goes under the existing "phon" group; "lexicon" is reused.
         self.assertEqual([(c["name"], c["parent_id"]) for c in plan["categories"]],
-                         [("pharyngeal", ex.groups["phon"]["id"])])
+                         [("pharyngeal", next(i for i, c in ex.categories.items() if c["name"] == "phon"))])
         outline = dataset_import.category_outline(plan, ex)
         self.assertEqual(outline[0]["under"], "phon")
         # "sheep" gains the lexicon question it didn't have before.
         self.assertEqual([u["phrase_ref"] for u in plan["master_updates"]], ["4"])
         self.assertEqual({p["_key"] for p in plan["sample_phrases"]}, {"K003_1", "K003_5", "K003_4"})
+
+    def test_deeper_levels_are_added_to_the_existing_tree(self):
+        first = dataset_import.parse(DEEP_CSV.encode(), separator="-")
+        ex = dataset_import.Existing(samples={"A1"}, next_category_id=max(c["id"] for c in first["categories"]) + 1)
+        for c in first["categories"]:
+            ex.categories[c["id"]] = {"name": c["name"], "parent_id": c["parent_id"],
+                                      "is_leaf": c["is_leaf"], "tag": c.get("tag")}
+            if c.get("tag"):
+                ex.tags[c["tag"]] = c["id"]
+        ids = {c["name"]: c["id"] for c in first["categories"]}
+        plan = dataset_import.parse(
+            b"sample,tag,phrase_text,phrase\nA2,SR-LOC-V-I,under,1\nA2,VD-1-VI-FUT,go,2\nA2,SR-LOC,place,3\n",
+            separator="-", existing=ex)
+        # New leaves go into the existing groups, at any depth, including a folded one.
+        self.assertEqual(sorted((c["name"], c["parent_id"]) for c in plan["categories"]),
+                         [("FUT", ids["1-VI"]), ("I", ids["V"])])
+        outline = {n["name"]: n["under"] for n in dataset_import.category_outline(plan, ex)}
+        self.assertEqual(outline, {"I": "SR › LOC › V", "FUT": "VD › 1-VI"})
+        # A tag naming an existing group makes that group a question.
+        self.assertEqual(plan["category_updates"], [{"id": ids["LOC"], "is_leaf": True, "tag": "SR-LOC"}])
 
     def test_samples_already_present_are_refused(self):
         ex, _ = self.existing()

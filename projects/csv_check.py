@@ -18,13 +18,17 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 
+from data.country_codes import normalize_country_code
+
 REQUIRED_COLUMNS = ("sample", "phrase_text", "phrase")
-OPTIONAL_COLUMNS = ("phrase_ref", "lat", "lon", "location", "tag")
+OPTIONAL_COLUMNS = ("phrase_ref", "lat", "lon", "location", "country_code", "tag")
 ALL_COLUMNS = REQUIRED_COLUMNS + OPTIONAL_COLUMNS
 MAX_ITEMS_PER_KIND = 25
 
 # Characters an ArangoDB document key (and so a sample id) may hold.
 _KEY_CHARS = re.compile(r"[A-Za-z0-9_\-:.@()+,=;$!*'%]")
+# ISO 3166-1 alpha-2, as the client resolves it to a country name and flag.
+_COUNTRY_CODE = re.compile(r"[A-Z]{2}")
 # UTF-8 text that was decoded as Windows-1252 at some point ("Ã©" for "é").
 _MOJIBAKE = re.compile(r"Ã[\u0080-¿]|â€|Ä[\u0080-¿]")
 
@@ -306,18 +310,24 @@ def _check_samples(by_sample, problems, existing_samples, has_coords):
                            "This sample is already in the project. Uploads only add new samples: remove its rows "
                            "from the file (or give the sample a new ID).",
                            row=first["_row"], column="sample", value=sample, note=f"{len(rows)} rows")
-        for col in ("lat", "lon", "location"):
+        for col in ("lat", "lon", "location", "country_code"):
             reference = first.get(col, "")
             for r in rows[1:]:
                 if r.get(col, "") != reference:
                     problems.error(
                         "sample_inconsistent",
-                        "A sample has different lat, lon or location in different rows. All rows of a sample "
-                        "must have the same values; correct the row that's wrong.",
+                        "A sample has different lat, lon, location or country_code in different rows. All rows "
+                        "of a sample must have the same values; correct the row that's wrong.",
                         row=r["_row"], column=col, value=r.get(col, ""),
                         note=f"sample {sample}; row {first['_row']} has '{reference}'",
                     )
                     break
+        code = first.get("country_code", "")
+        if code and not _COUNTRY_CODE.fullmatch(normalize_country_code(code)):
+            problems.error("country_code",
+                           "The country code isn't a two-letter ISO code. Use codes like IQ, SY or PS (the flag "
+                           "is shown from it), or leave the cell empty.",
+                           row=first["_row"], column="country_code", value=code, note=f"sample {sample}")
         if has_coords and not first.get("lat") and not first.get("lon"):
             problems.warn("sample_no_coords", "These samples have no coordinates and won't appear on the map.",
                           row=first["_row"], column="lat", value=sample)

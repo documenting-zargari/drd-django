@@ -102,6 +102,15 @@ class DatasetPlanTests(TestCase):
         animal = plan["master_phrases"][0]
         self.assertEqual(animal["question_ids"], sorted([leaf_by_tag["lexicon"], leaf_by_tag["phon-lateral"]]))
 
+    def test_country_code_is_stored_on_the_sample(self):
+        csv_text = ("sample,location,country_code,phrase_text,phrase\n"
+                    "PSE001,Tulkarm,ps,water,mayy\nFIN01,Helsinki,FIN,water,vesi\nX1,Nowhere,,water,w\n")
+        samples = {s["sample_ref"]: s for s in dataset_import.parse(csv_text.encode())["samples"]}
+        # Upper-cased, legacy codes mapped to alpha-2, empty ones left out.
+        self.assertEqual(samples["PSE001"]["country_code"], "PS")
+        self.assertEqual(samples["FIN01"]["country_code"], "FI")
+        self.assertNotIn("country_code", samples["X1"])
+
     def test_a_bare_prefix_tag_becomes_its_group(self):
         csv_text = "sample,tag,phrase_text,phrase\nA1,AC,x,1\nA1,AC-M,y,2\nA1,AC-T,z,3\n"
         plan = dataset_import.parse(csv_text.encode())
@@ -184,6 +193,14 @@ class CsvProblemTests(TestCase):
         item = errors["sample_inconsistent"]["items"][0]
         self.assertEqual((item["row"], item["column"], item["value"]), (3, "location", "Zaxo"))
         self.assertIn("row 2 has 'Zakho'", item["note"])
+
+    def test_country_code_problems(self):
+        header = "sample,location,country_code,phrase_text,phrase\n"
+        errors, warnings = self.problems("K1,Zakho,Iraq,sheep,pez\nK2,Duhok,IQ,sheep,pez\nK2,Duhok,SY,water,av\n",
+                                         header=header)
+        self.assertEqual(self.item(errors["country_code"]), (2, "country_code", "Iraq"))
+        self.assertEqual(self.item(errors["sample_inconsistent"]), (4, "country_code", "SY"))
+        self.assertNotIn("header_unknown", warnings)
 
     def test_warnings_come_with_errors_so_everything_is_fixed_in_one_go(self):
         errors, warnings = self.problems("K1,,,Zakho,lexicon,sheep,\n,,,Zakho,lexicon,water,av\n")

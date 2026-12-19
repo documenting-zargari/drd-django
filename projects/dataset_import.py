@@ -8,7 +8,8 @@ creates everything; later uploads add new samples (see `Existing`).
 
 From that it builds the whole project:
 
-- Samples        one per `sample` (coordinates from lat/lon, `location`)
+- Samples        one per `sample` (coordinates from lat/lon, `location`,
+                 and the optional ISO alpha-2 `country_code` for the flag)
 - Categories     from the comma-separated `tag`s. Tags sharing a prefix
                  ("phon-velar", "phon-lateral") are grouped under a parent
                  category named after the prefix ("phon"); a tag without a
@@ -30,6 +31,7 @@ from collections import Counter, OrderedDict, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
+from data.country_codes import normalize_country_code
 from projects.csv_check import (  # noqa: F401 (DatasetError re-exported)
     DatasetError,
     Problems,
@@ -174,6 +176,9 @@ def build_plan(table, problems, separator="-", visible=True, existing=None):
             "_key": ref, "sample_ref": ref, "location": location, "dialect_name": location,
             "visible": "Yes" if visible else "No", "migrant": "No", "source_type": "Dataset import",
         }
+        country_code = normalize_country_code(r.get("country_code"))
+        if country_code:
+            doc["country_code"] = country_code
         if lat_f is not None and lon_f is not None:
             doc["coordinates"] = {"latitude": lat_f, "longitude": lon_f}
         sample_docs.append(doc)

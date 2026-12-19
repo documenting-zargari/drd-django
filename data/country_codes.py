@@ -32,6 +32,14 @@ for _legacy, _iso in ISO_REMAP.items():
 del _legacy, _iso
 
 
+def normalize_country_code(value):
+    """Upper-case a stored/imported code and map a legacy one to alpha-2
+    ("fin" -> "FI", "ps" -> "PS"). Returns "" for an empty value; does not
+    validate that the result is a real country."""
+    code = (value or "").strip().upper()
+    return ISO_REMAP.get(code, code)
+
+
 def expand_with_legacy_aliases(codes):
     """Given canonical ISO alpha-2 codes, return them plus any legacy raw
     values that normalize to them (e.g. "FI" -> {"FI", "FIN"}).

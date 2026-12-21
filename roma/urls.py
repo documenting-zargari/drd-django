@@ -25,6 +25,7 @@ from rest_framework.reverse import reverse
 import data.urls
 import projects.urls
 import user.urls
+from data.audio_views import AudioView
 from user.views import CustomObtainAuthToken, logout_view, users_export_view
 
 router = routers.DefaultRouter()
@@ -124,6 +125,12 @@ def api_root(request, format=None):
                 "description": "Declarative table specs (schema v1) for data visualization. "
                                "PATCH a detail url (by slug) to update a view's spec.",
             },
+            "audio": {
+                "url": reverse("audio", request=request, format=format),
+                "description": "Audio recordings: GET ?sample=<ref> lists a sample's MP3 files; POST a multipart "
+                               "form (sample, kind=phrase|segment|transcription, ref, file) to upload or replace; "
+                               "DELETE ?sample=&kind=&ref= to remove. Editor+ role for the sample.",
+            },
             "backups": {
                 "url": reverse("backups-list", request=request, format=format),
                 "description": "Database backup/restore management",
@@ -147,6 +154,7 @@ urlpatterns = [
     # Django resolves urlpatterns in order and both match "".
     path("", api_root, name="api-root"),
     path("", include(router.urls)),
+    path("audio/", AudioView.as_view(), name="audio"),
     path("admin/", admin.site.urls),
     path("api-auth/", include("rest_framework.urls", namespace="rest_framework")),
     path("api/token/", CustomObtainAuthToken.as_view(), name="api_token_auth"),

@@ -206,6 +206,12 @@ STATIC_URL = "/static/"
 STATICFILES_DIRS = []
 MEDIA_ROOT = os.path.join(BASE_DIR, "media/")
 MEDIA_URL = "/media/"
+
+# Audio recordings (data/audio.py). The folder the client's nginx serves at
+# /mp3/ — on the cluster, the SMB share mounted into this pod too. No default:
+# unset means uploads are refused rather than written to the container's disk.
+AUDIO_ROOT = os.getenv("AUDIO_ROOT") or None
+AUDIO_MAX_BYTES = int(os.getenv("AUDIO_MAX_MB", "25")) * 1024 * 1024
 LOGIN_URL = "/login"
 LOGIN_REDIRECT_URL = "/"
 

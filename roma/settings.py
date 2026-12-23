@@ -212,6 +212,7 @@ MEDIA_URL = "/media/"
 # unset means uploads are refused rather than written to the container's disk.
 AUDIO_ROOT = os.getenv("AUDIO_ROOT") or None
 AUDIO_MAX_BYTES = int(os.getenv("AUDIO_MAX_MB", "25")) * 1024 * 1024
+AUDIO_ZIP_MAX_BYTES = int(os.getenv("AUDIO_ZIP_MAX_MB", "2048")) * 1024 * 1024
 LOGIN_URL = "/login"
 LOGIN_REDIRECT_URL = "/"
 

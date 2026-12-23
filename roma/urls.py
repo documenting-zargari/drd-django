@@ -25,7 +25,7 @@ from rest_framework.reverse import reverse
 import data.urls
 import projects.urls
 import user.urls
-from data.audio_views import AudioView
+from data.audio_views import AudioBulkView, AudioView, AudioZipView
 from user.views import CustomObtainAuthToken, logout_view, users_export_view
 
 router = routers.DefaultRouter()
@@ -155,6 +155,8 @@ urlpatterns = [
     path("", api_root, name="api-root"),
     path("", include(router.urls)),
     path("audio/", AudioView.as_view(), name="audio"),
+    path("audio/bulk/", AudioBulkView.as_view(), name="audio-bulk"),
+    path("audio/zip/", AudioZipView.as_view(), name="audio-zip"),
     path("admin/", admin.site.urls),
     path("api-auth/", include("rest_framework.urls", namespace="rest_framework")),
     path("api/token/", CustomObtainAuthToken.as_view(), name="api_token_auth"),

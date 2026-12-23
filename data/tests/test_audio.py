@@ -1,13 +1,16 @@
+import io
 import os
 import tempfile
+import time
+import zipfile
 from unittest.mock import MagicMock
 
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import SimpleTestCase, override_settings
 from rest_framework.test import APIRequestFactory, force_authenticate
 
-from data import audio
-from data.audio_views import AudioView
+from data import audio, audio_bulk
+from data.audio_views import AudioBulkView, AudioView, AudioZipView
 
 MP3 = b"ID3\x04\x00\x00\x00\x00\x00\x00" + b"\x00" * 100
 FRAME_MP3 = b"\xff\xfb\x90\x00" + b"\x00" * 100
@@ -188,3 +191,214 @@ class AudioViewTests(SimpleTestCase):
     @override_settings(AUDIO_ROOT=None)
     def test_unconfigured_server_returns_503(self):
         self.assertEqual(self._upload().status_code, 503)
+
+    def test_replace_and_delete_keep_the_old_file_in_the_trash(self):
+        self._upload()
+        self._upload(content=FRAME_MP3)
+        self._call("delete", _user(), query={"sample": "AL-001", "kind": "phrase", "ref": "80a"})
+        trash = os.path.join(self.tmp.name, audio.TRASH_DIR)
+        kept = sorted(
+            open(os.path.join(trash, stamp, "AL-001", "AL-001_80a.mp3"), "rb").read()
+            for stamp in os.listdir(trash)
+        )
+        self.assertEqual(sorted([MP3, FRAME_MP3]), kept)
+        # The trash never shows up as a sample's recording.
+        self.assertEqual(self._call("get", None, query={"sample": "AL-001"}).data["files"], [])
+
+
+class ParseNameTests(SimpleTestCase):
+    SAMPLES = {"AL-001", "AL", "AL_X", "AL_X_2"}
+
+    def test_the_three_kinds(self):
+        self.assertEqual(audio.parse_name("AL-001_80a.mp3", self.SAMPLES), ("AL-001", "phrase", "80a"))
+        self.assertEqual(audio.parse_name("AL-001_SEG_3.mp3", self.SAMPLES), ("AL-001", "segment", "3"))
+        self.assertEqual(audio.parse_name("AL-001_TRANS.MP3", self.SAMPLES), ("AL-001", "transcription", None))
+
+    def test_longest_sample_wins_unless_the_folder_says_otherwise(self):
+        self.assertEqual(audio.parse_name("AL_X_2_5.mp3", self.SAMPLES), ("AL_X_2", "phrase", "5"))
+        self.assertEqual(audio.parse_name("AL_X_2_5.mp3", self.SAMPLES, folder="AL_X"), ("AL_X", "phrase", "2_5"))
+
+    def test_bad_names(self):
+        for name in ["AL-001_80a.wav", "XX-1_80a.mp3", "AL-001_.mp3", "AL-001_SEG_x.mp3", "AL-001_a..b.mp3"]:
+            with self.assertRaises(audio.AudioError, msg=name):
+                audio.parse_name(name, self.SAMPLES)
+
+
+def _zip(files):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for name, content in files.items():
+            zf.writestr(name, content)
+    return buf.getvalue()
+
+
+class AudioBulkTests(SimpleTestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        override = override_settings(AUDIO_ROOT=self.tmp.name, AUDIO_MAX_BYTES=1024)
+        override.enable()
+        self.addCleanup(override.disable)
+        self.db = _db()
+        self.db.collections["SamplePhrases"].docs["AL-001_81"] = {
+            "_key": "AL-001_81", "sample": "AL-001", "phrase_ref": "81", "has_recording": False}
+        self.factory = APIRequestFactory()
+
+    def _post(self, data, user=None):
+        req = self.factory.post("/audio/bulk/", data, format="multipart")
+        req.arangodb = self.db
+        force_authenticate(req, user=user or _user())
+        return AudioBulkView.as_view()(req)
+
+    def _stage(self, files, user=None):
+        return self._post({"file": SimpleUploadedFile("a.zip", _zip(files), content_type="application/zip")}, user)
+
+    def _path(self, name):
+        return os.path.join(self.tmp.name, "AL-001", name)
+
+    def _actions(self, resp):
+        return {e["name"]: (e["action"], e.get("reason")) for e in resp.data["entries"]}
+
+    def test_preview_writes_nothing_and_explains_each_file(self):
+        os.makedirs(os.path.dirname(self._path("x")))
+        open(self._path("AL-001_81.mp3"), "wb").write(MP3)
+        resp = self._stage({
+            "AL-001/AL-001_80a.mp3": MP3,
+            "AL-001_81.mp3": FRAME_MP3,
+            "AL-001_SEG_3.mp3": MP3,
+            "AL-001_999.mp3": MP3,
+            "AL-002_TRANS.mp3": MP3,
+            "notes.txt": b"hi",
+            "AL-001_SEG_4.mp3": b"RIFF",
+            "big/AL-001_TRANS.mp3": b"ID3" + b"\0" * 2000,
+            "__MACOSX/AL-001/._AL-001_80a.mp3": b"junk",
+            "AL-001/.DS_Store": b"junk",
+        })
+        self.assertEqual(resp.status_code, 200, resp.data)
+        actions = self._actions(resp)
+        self.assertEqual(actions["AL-001/AL-001_80a.mp3"][0], "new")
+        self.assertEqual(actions["AL-001_81.mp3"][0], "replace")
+        self.assertEqual(actions["AL-001_SEG_3.mp3"][0], "new")
+        self.assertIn("no phrase 999", actions["AL-001_999.mp3"][1])
+        self.assertIn("no connected speech", actions["AL-002_TRANS.mp3"][1])
+        self.assertEqual(actions["notes.txt"][0], "error")
+        self.assertIn("no segment 4", actions["AL-001_SEG_4.mp3"][1])
+        self.assertIn("too large", actions["big/AL-001_TRANS.mp3"][1])
+        self.assertEqual(len(actions), 8)  # macOS clutter ignored
+        self.assertEqual(resp.data["summary"], {"new": 2, "replace": 1, "error": 5})
+        self.assertFalse(os.path.exists(self._path("AL-001_80a.mp3")))
+        self.assertEqual(open(self._path("AL-001_81.mp3"), "rb").read(), MP3)
+
+    def test_apply_without_replace_keeps_existing_recordings(self):
+        os.makedirs(os.path.dirname(self._path("x")))
+        open(self._path("AL-001_81.mp3"), "wb").write(MP3)
+        token = self._stage({"AL-001_80a.mp3": FRAME_MP3, "AL-001_81.mp3": FRAME_MP3}).data["token"]
+        resp = self._post({"token": token, "replace": "false"})
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual(resp.data["written"], 1)
+        self.assertEqual(open(self._path("AL-001_80a.mp3"), "rb").read(), FRAME_MP3)
+        self.assertEqual(open(self._path("AL-001_81.mp3"), "rb").read(), MP3)
+        self.assertTrue(self.db.collections["SamplePhrases"].get("AL-001_80a")["has_recording"])
+        # The staged zip is gone once applied.
+        self.assertEqual(self._post({"token": token}).status_code, 404)
+
+    def test_apply_with_replace_moves_old_files_to_one_trash_folder(self):
+        os.makedirs(os.path.dirname(self._path("x")))
+        open(self._path("AL-001_81.mp3"), "wb").write(MP3)
+        open(self._path("AL-001_80a.mp3"), "wb").write(MP3)
+        token = self._stage({"AL-001_80a.mp3": FRAME_MP3, "AL-001_81.mp3": FRAME_MP3}).data["token"]
+        resp = self._post({"token": token, "replace": "true"})
+        self.assertEqual(resp.data["written"], 2)
+        self.assertEqual(open(self._path("AL-001_81.mp3"), "rb").read(), FRAME_MP3)
+        trash = os.path.join(self.tmp.name, audio.TRASH_DIR)
+        (stamp,) = os.listdir(trash)
+        self.assertEqual(sorted(os.listdir(os.path.join(trash, stamp, "AL-001"))),
+                         ["AL-001_80a.mp3", "AL-001_81.mp3"])
+
+    def test_duplicates_only_first_used(self):
+        resp = self._stage({"a/AL-001_80a.mp3": MP3, "b/AL-001_80a.mp3": FRAME_MP3})
+        actions = self._actions(resp)
+        self.assertEqual(actions["a/AL-001_80a.mp3"][0], "new")
+        self.assertIn("more than once", actions["b/AL-001_80a.mp3"][1])
+
+    def test_paths_in_the_zip_cannot_escape(self):
+        token = self._stage({"../../AL-001_80a.mp3": MP3, "/abs/AL-001_81.mp3": MP3}).data["token"]
+        self._post({"token": token, "replace": "true"})
+        self.assertTrue(os.path.isfile(self._path("AL-001_80a.mp3")))
+        self.assertTrue(os.path.isfile(self._path("AL-001_81.mp3")))
+
+    def test_sample_restriction_and_roles(self):
+        actions = self._actions(self._stage({"AL-001_80a.mp3": MP3}, user=_user(allowed=["AL-002"])))
+        self.assertIn("no edit rights", actions["AL-001_80a.mp3"][1])
+        self.assertEqual(self._stage({"AL-001_80a.mp3": MP3}, user=_user(role="viewer")).status_code, 403)
+        req = self.factory.post("/audio/bulk/", {}, format="multipart")
+        req.arangodb = self.db
+        self.assertIn(AudioBulkView.as_view()(req).status_code, (401, 403))
+
+    def test_not_a_zip_and_bad_token(self):
+        resp = self._post({"file": SimpleUploadedFile("a.zip", b"nope")})
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(os.listdir(os.path.join(self.tmp.name, ".incoming")), [])
+        self.assertEqual(self._post({"token": "../../etc"}).status_code, 400)
+
+    def test_staged_zips_expire(self):
+        token = self._stage({"AL-001_80a.mp3": MP3}).data["token"]
+        path = os.path.join(self.tmp.name, ".incoming", f"{token}.zip")
+        old = time.time() - audio_bulk.STAGED_MAX_AGE - 10
+        os.utime(path, (old, old))
+        self._stage({"AL-001_81.mp3": MP3})
+        self.assertFalse(os.path.exists(path))
+
+
+class AudioZipTests(SimpleTestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        override = override_settings(AUDIO_ROOT=self.tmp.name)
+        override.enable()
+        self.addCleanup(override.disable)
+        self.db = _db()
+        for sample, name, content in [("AL-001", "AL-001_80a.mp3", MP3), ("AL-001", "AL-001_TRANS.mp3", FRAME_MP3),
+                                      ("AL-002", "AL-002_1.mp3", MP3), ("ZZ-9", "ZZ-9_1.mp3", MP3)]:
+            os.makedirs(os.path.join(self.tmp.name, sample), exist_ok=True)
+            open(os.path.join(self.tmp.name, sample, name), "wb").write(content)
+
+    def _get(self, query=""):
+        req = APIRequestFactory().get("/audio/zip/" + query)
+        req.arangodb = self.db
+        return AudioZipView.as_view()(req)
+
+    def _names(self, resp):
+        self.assertEqual(resp.status_code, 200)
+        data = b"".join(resp.streaming_content)
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            self.assertIsNone(zf.testzip())
+            return {n: zf.read(n) for n in zf.namelist()}
+
+    def test_selected_samples(self):
+        resp = self._get("?samples=AL-001")
+        self.assertIn('filename="audio-AL-001.zip"', resp["Content-Disposition"])
+        self.assertEqual(self._names(resp), {"AL-001/AL-001_80a.mp3": MP3, "AL-001/AL-001_TRANS.mp3": FRAME_MP3})
+
+    def test_whole_project_only_includes_its_own_samples(self):
+        self.db.collections["Samples"].docs["s3"] = {"_key": "s3", "sample_ref": "Gurbet Varieties"}
+        self.assertEqual(sorted(self._names(self._get())),
+                         ["AL-001/AL-001_80a.mp3", "AL-001/AL-001_TRANS.mp3", "AL-002/AL-002_1.mp3"])
+
+    def test_check_reports_what_the_zip_would_hold(self):
+        resp = self._get("?samples=AL-001,AL-002&check=1")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.data, {"files": 3, "samples": 2, "bytes": 2 * len(MP3) + len(FRAME_MP3)})
+        os.remove(os.path.join(self.tmp.name, "AL-002", "AL-002_1.mp3"))
+        self.assertEqual(self._get("?samples=AL-002&check=1").data, {"files": 0, "samples": 0, "bytes": 0})
+
+    def test_unknown_sample_and_empty(self):
+        self.assertEqual(self._get("?samples=ZZ-9").status_code, 400)
+        os.remove(os.path.join(self.tmp.name, "AL-002", "AL-002_1.mp3"))
+        self.assertEqual(self._get("?samples=AL-002").status_code, 404)
+
+    def test_downloaded_zip_uploads_again(self):
+        data = b"".join(self._get("?samples=AL-001").streaming_content)
+        entries = audio_bulk.plan(io.BytesIO(data), self.db)
+        self.assertEqual({e["name"]: e["action"] for e in entries},
+                         {"AL-001/AL-001_80a.mp3": "replace", "AL-001/AL-001_TRANS.mp3": "replace"})

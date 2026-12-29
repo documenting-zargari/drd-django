@@ -1920,3 +1920,29 @@ class InsertErrorReportingTests(SimpleTestCase):
         resp = self._create_master_phrase(self._insert_error(1210, "unique constraint violated"))
         self.assertEqual(resp.status_code, 409)
         self.assertIn("already exists", resp.data["error"])
+
+
+class CategoryListQueryTests(SimpleTestCase):
+    """GET /categories/?parent_id= lists children in their edited order and
+    hides only Romani's meta pages, not whatever has id 2 or 3."""
+
+    def _query(self):
+        from data.views import CategoryViewSet
+
+        queries = []
+        db = MagicMock()
+        db.aql.execute.side_effect = lambda q, bind_vars=None: queries.append(q) or iter([])
+        db.collection.return_value.revision.return_value = "r"
+        vs = CategoryViewSet()
+        vs.request = MagicMock(arangodb=db, query_params={"parent_id": "1"})
+        vs.get_queryset()
+        return next(q for q in queries if "doc.parent_id == @pid" in q)
+
+    def test_sorts_by_order_then_id(self):
+        self.assertIn("SORT doc.order, doc.id", self._query())
+
+    def test_hides_meta_pages_by_path_not_by_id(self):
+        # Regression: `id NOT IN [2, 3]` hid Kurdish "morphs" (id 2).
+        query = self._query()
+        self.assertNotIn("[2, 3]", query)
+        self.assertIn("browse/meta/", query)

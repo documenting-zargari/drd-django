@@ -16,6 +16,7 @@ COLLECTIONS = [
     "CategoryEdits",
     "ImportBatches",
     "MasterPhrases",
+    "Meta",
     "SamplePhrases",
     "Samples",
     "Sources",

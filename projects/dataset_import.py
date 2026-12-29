@@ -34,6 +34,7 @@ from collections import Counter, OrderedDict, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
+from data.category_ops import COUNTER_KEY, ORDER_STEP
 from data.country_codes import normalize_country_code
 from projects.csv_check import (  # noqa: F401 (DatasetError re-exported)
     DatasetError,
@@ -73,13 +74,14 @@ def _tags(value):
 class Existing:
     """What a project already holds, so an upload adds to it instead of
     duplicating: prompts are matched by their English text, tags by the
-    `tag` stored on each category, and samples already present are refused."""
+    `aliases` stored on each category (import strings and former names), and
+    samples already present are refused."""
 
     samples: set = field(default_factory=set)
     masters: dict = field(default_factory=dict)  # english -> {"phrase_ref", "question_ids"} (first by text)
     by_ref: dict = field(default_factory=dict)  # phrase_ref -> {"phrase_ref", "english", "question_ids"}
     tags: dict = field(default_factory=dict)  # tag -> category id
-    categories: dict = field(default_factory=dict)  # id -> {"name", "parent_id", "is_leaf", "tag"}
+    categories: dict = field(default_factory=dict)  # id -> {"name", "parent_id", "is_leaf", "aliases", "order"}
     next_category_id: int = ROOT_CATEGORY_ID + 1
     next_ref: int = 1
 
@@ -94,13 +96,19 @@ def load_existing(db):
         if str(m["r"]).isdigit():
             ex.next_ref = max(ex.next_ref, int(m["r"]) + 1)
     for c in db.aql.execute("FOR c IN Categories RETURN {id: c.id, name: c.name, p: c.parent_id, "
-                            "tag: c.tag, leaf: c.is_leaf}"):
+                            "aliases: APPEND(c.aliases || [], c.tag ? [c.tag] : [], true), "
+                            "leaf: c.is_leaf, order: c.order}"):
         ex.next_category_id = max(ex.next_category_id, (c["id"] or 0) + 1)
-        if c["tag"]:
-            ex.tags[c["tag"]] = c["id"]
+        for alias in c["aliases"]:
+            ex.tags.setdefault(alias, c["id"])
         if c["id"] != ROOT_CATEGORY_ID:
-            ex.categories[c["id"]] = {"name": c["name"] or "", "parent_id": c["p"],
-                                      "is_leaf": bool(c["leaf"]), "tag": c["tag"]}
+            ex.categories[c["id"]] = {"name": c["name"] or "", "parent_id": c["p"], "is_leaf": bool(c["leaf"]),
+                                      "aliases": c["aliases"], "order": c["order"]}
+    # Ids of deleted categories are never reused: start above the id counter.
+    if db.has_collection("Meta"):
+        counter = db.collection("Meta").get(COUNTER_KEY)
+        if counter:
+            ex.next_category_id = max(ex.next_category_id, counter["value"] + 1)
     return ex
 
 
@@ -130,15 +138,21 @@ def _category_tree(tags, separator, existing):
     tag_ids = {t: existing.tags[t] for t in tags if t in existing.tags}
     categories, updates, next_id = [], [], existing.next_category_id
 
-    children_of = defaultdict(dict)  # existing parent id -> {name: id}
+    children_of = defaultdict(dict)  # existing parent id -> {name or former name: id}
+    last_order = defaultdict(int)  # parent id -> highest sibling order
+    for cid, c in existing.categories.items():
+        for alias in c["aliases"]:  # a renamed group is still found under its old name
+            children_of[c["parent_id"]].setdefault(alias, cid)
+        last_order[c["parent_id"]] = max(last_order[c["parent_id"]], c["order"] or 0)
     for cid, c in existing.categories.items():
         children_of[c["parent_id"]][c["name"]] = cid
 
     def add(name, parent_id, is_leaf, tag=None):
         nonlocal next_id
-        doc = {"id": next_id, "name": name, "parent_id": parent_id, "is_leaf": is_leaf}
+        last_order[parent_id] += ORDER_STEP
+        doc = {"id": next_id, "name": name, "parent_id": parent_id, "is_leaf": is_leaf,
+               "order": last_order[parent_id], "aliases": [tag] if tag else []}
         if tag:
-            doc["tag"] = tag
             tag_ids[tag] = next_id
         categories.append(doc)
         next_id += 1
@@ -169,7 +183,7 @@ def _category_tree(tags, separator, existing):
                     deeper.append((lv, tag))
                 else:  # the tag is the existing category: make it a question
                     tag_ids[tag] = cid
-                    if not existing.categories[cid]["tag"]:
+                    if tag not in existing.categories[cid]["aliases"]:
                         updates.append({"id": cid, "is_leaf": True, "tag": tag})
             if deeper:
                 place(cid, deeper)
@@ -330,7 +344,7 @@ def category_outline(plan, existing=None):
     """The new categories as nested {name, tag, under, children} for a
     preview; `under` names the existing parent a new branch is added to."""
     known = existing.categories if existing else {}
-    nodes = {c["id"]: {"name": c["name"], "tag": c.get("tag"), "under": None, "children": []}
+    nodes = {c["id"]: {"name": c["name"], "tag": (c.get("aliases") or [None])[0], "under": None, "children": []}
              for c in plan["categories"]}
     roots = []
     for c in plan["categories"]:
@@ -380,7 +394,8 @@ def apply_plan(db, plan, username=""):
             _set_question_ids(db, u["phrase_ref"], u["question_ids"])
             done_updates.append(u)
         for u in plan.get("category_updates", []):
-            db.aql.execute("FOR c IN Categories FILTER c.id == @id UPDATE c WITH {is_leaf: true, tag: @tag} "
+            db.aql.execute("FOR c IN Categories FILTER c.id == @id "
+                           "UPDATE c WITH {is_leaf: true, aliases: APPEND(c.aliases || [], [@tag], true)} "
                            "IN Categories", bind_vars={"id": u["id"], "tag": u["tag"]})
     except Exception:
         for u in done_updates:

@@ -95,7 +95,7 @@ class DatasetPlanTests(TestCase):
         # phon has two tags -> a group; pos and verb have one each -> kept whole.
         self.assertEqual(outline, {"phon": ["lateral", "velar"], "lexicon": [], "pos-pron": [], "verb-past-tr": []})
         plan = kurdish_plan()
-        leaf_by_tag = {c["tag"]: c["id"] for c in plan["categories"] if c.get("tag")}
+        leaf_by_tag = {c["aliases"][0]: c["id"] for c in plan["categories"] if c["aliases"]}
         saw = plan["master_phrases"][1]
         self.assertEqual(saw["question_ids"], sorted([leaf_by_tag["pos-pron"], leaf_by_tag["verb-past-tr"]]))
         # A master phrase seen with two different tags gets both.
@@ -351,10 +351,10 @@ class DatasetAddTests(TestCase):
         for m in first["master_phrases"]:
             ex.masters[m["english"]] = {"phrase_ref": m["phrase_ref"], "question_ids": m["question_ids"]}
         for c in first["categories"]:
-            if c.get("tag"):
-                ex.tags[c["tag"]] = c["id"]
+            for alias in c["aliases"]:
+                ex.tags[alias] = c["id"]
             ex.categories[c["id"]] = {"name": c["name"], "parent_id": c["parent_id"],
-                                      "is_leaf": c["is_leaf"], "tag": c.get("tag")}
+                                      "is_leaf": c["is_leaf"], "aliases": c["aliases"], "order": c["order"]}
         ex.next_category_id = max(c["id"] for c in first["categories"]) + 1
         ex.next_ref = len(first["master_phrases"]) + 1
         return ex, first
@@ -383,10 +383,10 @@ class DatasetAddTests(TestCase):
         first = dataset_import.parse(DEEP_CSV.encode(), separator="-")
         ex = dataset_import.Existing(samples={"A1"}, next_category_id=max(c["id"] for c in first["categories"]) + 1)
         for c in first["categories"]:
+            for alias in c["aliases"]:
+                ex.tags[alias] = c["id"]
             ex.categories[c["id"]] = {"name": c["name"], "parent_id": c["parent_id"],
-                                      "is_leaf": c["is_leaf"], "tag": c.get("tag")}
-            if c.get("tag"):
-                ex.tags[c["tag"]] = c["id"]
+                                      "is_leaf": c["is_leaf"], "aliases": c["aliases"], "order": c["order"]}
         ids = {c["name"]: c["id"] for c in first["categories"]}
         plan = dataset_import.parse(
             b"sample,tag,phrase_text,phrase\nA2,SR-LOC-V-I,under,1\nA2,VD-1-VI-FUT,go,2\nA2,SR-LOC,place,3\n",

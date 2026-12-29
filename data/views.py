@@ -281,14 +281,17 @@ class CategoryViewSet(ArangoModelViewSet):
         parent_id = self.request.query_params.get("parent_id")
         db = self.request.arangodb
         pid = int(parent_id) if parent_id else 1
-        # Explicit SORT: the child order is the authored hierarchy order (id
-        # ascending). Without it, ArangoDB returns documents in storage order,
-        # which shifts whenever a doc is updated (e.g. stamping `view_slug`).
+        # Explicit SORT: siblings in their edited `order`, then id (the
+        # authored order before `order` existed). Without it, ArangoDB returns
+        # documents in storage order, which shifts on every update. The
+        # Romani "Sample Details"/"Source" meta pages (path browse/meta/...)
+        # aren't categories; they used to be excluded by id 2/3, which hid
+        # real categories in other projects.
         cursor = db.aql.execute(
             """
             FOR doc IN Categories
-              FILTER doc.parent_id == @pid AND doc.id NOT IN [2, 3]
-              SORT doc.id ASC
+              FILTER doc.parent_id == @pid AND NOT (doc.path LIKE 'browse/meta/%')
+              SORT doc.order, doc.id
               RETURN doc
             """,
             bind_vars={"pid": pid},

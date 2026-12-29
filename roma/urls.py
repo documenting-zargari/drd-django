@@ -81,7 +81,7 @@ def api_root(request, format=None):
             },
             "master-phrases": {
                 "url": reverse("master-phrases-list", request=request, format=format),
-                "description": "Phrase-concept-level fields (english, conjugated, question_ids, category_ids) shared "
+                "description": "Master-phrase-level fields (english, conjugated, question_ids, category_ids) shared "
                                "across every sample's recording of a phrase_ref. Global-admin only; PATCH a detail url.",
             },
             "transcriptions": {

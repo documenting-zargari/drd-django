@@ -1,4 +1,5 @@
 from unittest.mock import MagicMock
+from rest_framework.test import APIRequestFactory, force_authenticate
 
 from django.contrib.auth.models import AnonymousUser
 from django.test import RequestFactory, SimpleTestCase
@@ -1880,3 +1881,42 @@ class AnswerSampleFilterTests(SimpleTestCase):
         vs.get_queryset()
         args = vs.get_answers_with_field_filters.call_args[0]
         self.assertEqual(args[1], ["AL-001"])
+
+
+class InsertErrorReportingTests(SimpleTestCase):
+    """Regression (beta, 2026-12-29): with ArangoDB unable to write to disk,
+    creating a phrase said "Phrase number … already exists" for any number,
+    because every insert error was reported as a duplicate."""
+
+    def _insert_error(self, code, message):
+        from arango.exceptions import DocumentInsertError
+
+        resp = MagicMock(error_code=code, error_message=message, status_code=500, status_text="",
+                         url="", method="post", headers={}, body={})
+        return DocumentInsertError(resp, MagicMock())
+
+    def _create_master_phrase(self, insert_side_effect):
+        from data.views import MasterPhraseViewSet
+
+        collection = MagicMock()
+        collection.get.return_value = None  # the number is free
+        collection.insert.side_effect = insert_side_effect
+        db = MagicMock()
+        db.collection.return_value = collection
+        req = APIRequestFactory().post("/master-phrases/", {"phrase_ref": "900", "english": "new"}, format="json")
+        req.arangodb = db
+        user = MagicMock(is_authenticated=True, is_global_admin=True)
+        force_authenticate(req, user=user)
+        return MasterPhraseViewSet.as_view({"post": "create"})(req)
+
+    def test_storage_failure_is_not_reported_as_a_duplicate(self):
+        resp = self._create_master_phrase(self._insert_error(
+            1305, "IO error: While fdatasync: Cannot send after transport endpoint shutdown"))
+        self.assertEqual(resp.status_code, 503)
+        self.assertNotIn("already exists", resp.data["error"])
+        self.assertIn("IO error", resp.data["error"])
+
+    def test_a_taken_key_is_still_a_conflict(self):
+        resp = self._create_master_phrase(self._insert_error(1210, "unique constraint violated"))
+        self.assertEqual(resp.status_code, 409)
+        self.assertIn("already exists", resp.data["error"])

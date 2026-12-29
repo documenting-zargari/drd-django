@@ -198,6 +198,28 @@ def _wordlist_response(db, collection, text_field, sample_refs, opts):
 # has_children field is unset on every doc, so is_leaf is the only reliable
 # signal. (A separate ResearchQuestions mirror collection used to duplicate
 # the is_leaf subset; it was folded back into Categories in 2026-10.)
+# ArangoDB's "unique constraint violated": the key (or a unique index value)
+# is taken. Any other insert error is a database fault, not a duplicate.
+ERR_UNIQUE_CONSTRAINT = 1210
+
+
+def _insert_or_error(collection, doc, duplicate_message):
+    """Insert `doc`; None on success, else the error Response: 409 with
+    `duplicate_message` only when the key is really taken, 503 with the
+    database's own message for anything else (e.g. storage failures, which
+    used to be reported as "already exists")."""
+    try:
+        collection.insert(doc)
+    except DocumentInsertError as e:
+        if e.error_code == ERR_UNIQUE_CONSTRAINT:
+            return Response({"error": duplicate_message}, status=status.HTTP_409_CONFLICT)
+        return Response(
+            {"error": f"The database could not save this: {e.error_message or e}"},
+            status=status.HTTP_503_SERVICE_UNAVAILABLE,
+        )
+    return None
+
+
 def _valid_question_ids(db, ids):
     """The subset of `ids` that are research questions."""
     return set(db.aql.execute(
@@ -563,7 +585,7 @@ class PhraseViewSet(ArangoModelViewSet):
     - GET /phrases/all-for-sample/?sample=<sample_ref> - Every MasterPhrase, with Romani text where a SamplePhrase exists for this sample
     - GET /phrases/<id>/ - Retrieve specific phrase by ID
     - GET /phrases/by-answer/?answer_key=<key> - Get phrases linked to an answer's research question
-    - POST /phrases/ - Add a per-sample recording of an existing phrase concept (sample/phrase_ref required)
+    - POST /phrases/ - Add a per-sample recording of an existing master phrase (sample/phrase_ref required)
     - DELETE /phrases/{sample}_{phrase_ref}/ - Delete this one sample's recording only
     - POST /phrases/search/ - Search phrases (see that endpoint for parameters)
     - POST /phrases/export/ - Export matching phrases without pagination (see that endpoint for parameters)
@@ -632,12 +654,12 @@ class PhraseViewSet(ArangoModelViewSet):
 
     def create(self, request):
         """
-        POST /phrases/ — add a per-sample recording of an existing phrase
-        concept. Requires editor+ role for the target sample (editors with
+        POST /phrases/ — add a per-sample recording of an existing master
+        phrase. Requires editor+ role for the target sample (editors with
         sample restrictions may only add phrases for their allowed samples).
 
         Required: sample, phrase_ref (must already name an existing
-        MasterPhrase — create the phrase concept first via
+        MasterPhrase — create the master phrase first via
         POST /master-phrases/ if it doesn't exist yet).
         Optional: phrase (Romani text; may be left blank and filled in later
         via PATCH).
@@ -659,7 +681,7 @@ class PhraseViewSet(ArangoModelViewSet):
 
         if not db.collection(MasterPhrase.collection_name).get(phrase_ref):
             return Response(
-                {"error": f"No such phrase concept '{phrase_ref}'. Create it first via POST /master-phrases/."},
+                {"error": f"No such master phrase '{phrase_ref}'. Create it first via POST /master-phrases/."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
@@ -679,13 +701,9 @@ class PhraseViewSet(ArangoModelViewSet):
             "question_overrides": {"include": [], "exclude": []},
             "category_overrides": {"include": [], "exclude": []},
         }
-        try:
-            collection.insert(doc)
-        except DocumentInsertError:
-            return Response(
-                {"error": f"Phrase '{phrase_ref}' already exists for sample '{sample_ref}'."},
-                status=status.HTTP_409_CONFLICT,
-            )
+        err = _insert_or_error(collection, doc, f"Phrase '{phrase_ref}' already exists for sample '{sample_ref}'.")
+        if err:
+            return err
 
         created = self._merge_with_master(db, collection.get(key))
         serializer = self.serializer_class(created, context={"request": request})
@@ -694,7 +712,7 @@ class PhraseViewSet(ArangoModelViewSet):
     def destroy(self, request, pk=None):
         """
         DELETE /phrases/{sample}_{phrase_ref}/ — deletes this one sample's
-        recording only. The phrase concept (MasterPhrase: english gloss,
+        recording only. The master phrase (MasterPhrase: english gloss,
         linked questions/categories) and every other sample's recording of
         it are untouched — for that, see MasterPhraseViewSet.destroy()
         instead. Requires editor+ role for this phrase's sample.
@@ -1188,7 +1206,7 @@ class PhraseViewSet(ArangoModelViewSet):
         - match ('substring' default | 'whole_word'), fold (bool, default true): concordance matching.
         - country_codes, contact_languages, dialect_groups, source_type, migrant
           (optional): sample filters, see data.sample_scope.
-        - group ('concept'): collapse free-text results to one row per (phrase_ref,
+        - group ('form'): collapse free-text results to one row per (phrase_ref,
           distinct Romani form) — {phrase_ref, phrase, english, count, samples:[{sample,
           sample_label}]} — capped at 3000 rows. Response also carries `grouped: true`
           and `group_count` (total distinct forms, may exceed the 3000 returned).
@@ -1202,11 +1220,11 @@ class PhraseViewSet(ArangoModelViewSet):
         sort = request.data.get("sort", "phrase_ref")
         field = request.data.get("field", "both")  # 'romani', 'english', or 'both'
         match, fold = _parse_concord_options(request)
-        # group='concept' collapses the free-text results to one row per
+        # group='form' collapses the free-text results to one row per
         # (phrase_ref, distinct Romani form) with its list of attesting samples,
         # so a caller grouping client-side gets the COMPLETE set of forms/
-        # concepts without paging through every per-sample record.
-        grouped = request.data.get("group") == "concept"
+        # master phrases without paging through every per-sample record.
+        grouped = request.data.get("group") == "form"
         page = int(request.data.get("page", 1))
         default_size, max_size = (3000, 3000) if grouped else (50, 200)
         page_size = min(int(request.data.get("page_size", default_size)), max_size)
@@ -1532,7 +1550,7 @@ class PhraseViewSet(ArangoModelViewSet):
 
         Body params as `search` (paging / `field` ignored — phrase frequency
         always counts Romani forms). Response mirrors
-        /transcriptions/frequency/ plus `concept_count` (distinct phrase_ref).
+        /transcriptions/frequency/ plus `master_phrase_count` (distinct phrase_ref).
         """
         query = request.data.get("query", "").strip()
         if not query or len(query) < 2:
@@ -1601,7 +1619,7 @@ class PhraseViewSet(ArangoModelViewSet):
                 total_occurrences: SUM(rows[*].hits),
                 document_matches: LENGTH(rows),
                 sample_count: LENGTH(UNIQUE(rows[*].sample)),
-                concept_count: LENGTH(UNIQUE(rows[*].phrase_ref)),
+                master_phrase_count: LENGTH(UNIQUE(rows[*].phrase_ref)),
                 dialect_count: LENGTH(UNIQUE(rows[* FILTER CURRENT.dialect != null].dialect)),
                 country_count: LENGTH(UNIQUE(rows[* FILTER CURRENT.country_code != null].country_code)),
                 by_country: (
@@ -1662,24 +1680,24 @@ class MasterPhraseViewSet(ArangoModelViewSet):
 
     Available endpoints:
     - GET /master-phrases/{phrase_ref}/ - read english/conjugated/question_ids/category_ids
-      for one phrase concept (public read — used by the admin "Edit Phrase
-      Concept" modal, and cheaper than the old approach of denormalizing
+      for one master phrase (public read — used by the admin "Edit Master
+      Phrase" modal, and cheaper than the old approach of denormalizing
       question_ids onto every bulk phrase list/search response)
     - GET /master-phrases/ - list all MasterPhrase docs (phrase_ref/english/conjugated/
       question_ids/category_ids), unpaginated — used by the admin "Edit Master Phrases" list.
-    - POST /master-phrases/ - create a new phrase concept (phrase_ref/english required)
+    - POST /master-phrases/ - create a new master phrase (phrase_ref/english required)
     - PATCH /master-phrases/{phrase_ref}/ - update english/conjugated/question_ids/category_ids
     - GET /master-phrases/{phrase_ref}/impact/ - count + sample_refs of every SamplePhrase
-      recording this phrase concept, for the delete confirmation below
+      recording this master phrase, for the delete confirmation below
     - GET /master-phrases/{phrase_ref}/translations/ - per-language translations of
       this phrase's English gloss (english field above is the English one)
     - PATCH /master-phrases/{phrase_ref}/translations/ - replace the per-language
       translations list (upserts the Translations doc); global-admin only
-    - DELETE /master-phrases/{phrase_ref}/ - delete this phrase concept AND every sample's
+    - DELETE /master-phrases/{phrase_ref}/ - delete this master phrase AND every sample's
       recording of it (cascade) — see destroy() docstring
 
     Editing a MasterPhrase affects every sample of that phrase at once, and
-    defines the phrase concept itself (english gloss, which research
+    defines the master phrase itself (english gloss, which research
     questions/categories it answers) rather than one sample's transcription
     of it — this is meta-editor/superadmin territory (global admin), not the
     regular per-sample CanEditSample privilege used elsewhere. Sample
@@ -1709,7 +1727,7 @@ class MasterPhraseViewSet(ArangoModelViewSet):
 
     def create(self, request):
         """
-        POST /master-phrases/ — create a new phrase concept.
+        POST /master-phrases/ — create a new master phrase.
 
         Required: phrase_ref, english. Optional: conjugated, question_ids,
         category_ids (validated the same way as PATCH, below).
@@ -1770,13 +1788,9 @@ class MasterPhraseViewSet(ArangoModelViewSet):
             "question_ids": question_ids,
             "category_ids": category_ids,
         }
-        try:
-            collection.insert(doc)
-        except DocumentInsertError:
-            return Response(
-                {"error": f"Phrase number '{phrase_ref}' already exists."},
-                status=status.HTTP_409_CONFLICT,
-            )
+        err = _insert_or_error(collection, doc, f"Phrase number '{phrase_ref}' already exists.")
+        if err:
+            return err
 
         created = collection.get(phrase_ref)
         serializer = self.serializer_class(created, context={"request": request})
@@ -1828,8 +1842,8 @@ class MasterPhraseViewSet(ArangoModelViewSet):
     def impact(self, request, pk=None):
         """
         GET /master-phrases/{phrase_ref}/impact/ — how many samples have a
-        recording of this phrase concept, and which ones. Backs the "Delete
-        Phrase Concept" confirmation dialog (destroy() below), so the admin
+        recording of this master phrase, and which ones. Backs the "Delete
+        Master Phrase" confirmation dialog (destroy() below), so the admin
         sees what's about to be cascade-deleted before confirming. Public
         read, same as the rest of this viewset's GETs.
         """
@@ -1915,7 +1929,7 @@ class MasterPhraseViewSet(ArangoModelViewSet):
     def destroy(self, request, pk=None):
         """
         DELETE /master-phrases/{phrase_ref}/ — permanently deletes this
-        phrase concept AND every sample's recording of it (cascade delete
+        master phrase AND every sample's recording of it (cascade delete
         of the matching SamplePhrases). Rare and destructive by design —
         the client is expected to call impact() first and have the admin
         confirm against its counts/sample list. Global-admin only.

@@ -166,6 +166,7 @@ class ProjectViewSet(viewsets.ModelViewSet):
             plan = dataset_import.parse(
                 upload.read(), separator=request.data.get("separator", "-"),
                 visible=_flag(request.data.get("visible", "true")), existing=existing,
+                every_level=_flag(request.data.get("every_level", "true")),
             )
         except dataset_import.DatasetError as e:
             return Response({"errors": e.errors, "warnings": e.warnings}, status=status.HTTP_400_BAD_REQUEST)

@@ -91,9 +91,13 @@ class DatasetPlanTests(TestCase):
         self.assertEqual([p["_key"] for p in plan["sample_phrases"]], ["K001_1", "K001_2", "K001_3", "K002_1"])
 
     def test_tags_group_by_shared_prefix(self):
-        outline = {n["name"]: [c["name"] for c in n["children"]] for n in dataset_import.category_outline(kurdish_plan())}
-        # phon has two tags -> a group; pos and verb have one each -> kept whole.
+        outline = {n["name"]: [c["name"] for c in n["children"]]
+                   for n in dataset_import.category_outline(kurdish_plan(every_level=False))}
+        # Merging: phon has two tags -> a group; pos and verb have one each -> kept whole.
         self.assertEqual(outline, {"phon": ["lateral", "velar"], "lexicon": [], "pos-pron": [], "verb-past-tr": []})
+        # By default every separator starts a level.
+        outline = {n["name"]: [c["name"] for c in n["children"]] for n in dataset_import.category_outline(kurdish_plan())}
+        self.assertEqual(outline, {"phon": ["lateral", "velar"], "lexicon": [], "pos": ["pron"], "verb": ["past"]})
         plan = kurdish_plan()
         leaf_by_tag = {c["aliases"][0]: c["id"] for c in plan["categories"] if c["aliases"]}
         saw = plan["master_phrases"][1]
@@ -130,12 +134,12 @@ DEEP_CSV = (
 class DeepCategoryTests(TestCase):
     """Tags are split into levels at the separator, to any depth."""
 
-    def outline(self, csv_text, separator="-"):
+    def outline(self, csv_text, separator="-", every_level=False):
         def walk(n):
             return {n["name"] + ("*" if n["tag"] else ""): [walk(c) for c in n["children"]]} if n["children"] \
                 else n["name"] + ("*" if n["tag"] else "")
         return [walk(n) for n in dataset_import.category_outline(
-            dataset_import.parse(csv_text.encode(), separator=separator))]
+            dataset_import.parse(csv_text.encode(), separator=separator, every_level=every_level))]
 
     def test_tags_nest_to_any_depth(self):
         # (* = research question.) LOC-H has a single tag, so "H-A" stays whole;
@@ -156,6 +160,19 @@ class DeepCategoryTests(TestCase):
         self.assertEqual(self.outline(csv_text, separator=": "), [
             "Copula*", {"Semantic Role": ["Benefactive*", {"Location": ["Proximate*", "Vertical: on (contact)*"]}]},
         ])
+
+    def test_every_level_splits_at_every_separator(self):
+        # The default: no level is merged, even one that would hold a single category.
+        csv_text = ('sample,tag,phrase_text,phrase\n'
+                    'A,"MS: intransitive: agent: feminine,MS: intransitive: agent: masculine",a,1\n'
+                    'A,"MS: subordination: conditional,MS: plural",b,2\n')
+        self.assertEqual(self.outline(csv_text, separator=": ", every_level=True), [
+            {"MS": [{"intransitive": [{"agent": ["feminine*", "masculine*"]}]}, "plural*",
+                    {"subordination": ["conditional*"]}]},
+        ])
+        # A tag that is itself a start stays a question with its subcategories.
+        self.assertEqual(self.outline("sample,tag,phrase_text,phrase\nA,X-Y,a,1\nA,X-Y-1,b,2\n", every_level=True),
+                         [{"X": [{"Y*": ["1*"]}]}])
 
     def test_no_separator_means_no_grouping(self):
         self.assertEqual(self.outline("sample,tag,phrase_text,phrase\nA,a-b,x,1\nA,a-c,y,2\n", separator=""),
@@ -380,7 +397,7 @@ class DatasetAddTests(TestCase):
         self.assertEqual({p["_key"] for p in plan["sample_phrases"]}, {"K003_1", "K003_5", "K003_4"})
 
     def test_deeper_levels_are_added_to_the_existing_tree(self):
-        first = dataset_import.parse(DEEP_CSV.encode(), separator="-")
+        first = dataset_import.parse(DEEP_CSV.encode(), separator="-", every_level=False)
         ex = dataset_import.Existing(samples={"A1"}, next_category_id=max(c["id"] for c in first["categories"]) + 1)
         for c in first["categories"]:
             for alias in c["aliases"]:
@@ -391,7 +408,8 @@ class DatasetAddTests(TestCase):
         plan = dataset_import.parse(
             b"sample,tag,phrase_text,phrase\nA2,SR-LOC-V-I,under,1\nA2,VD-1-VI-FUT,go,2\nA2,SR-LOC,place,3\n",
             separator="-", existing=ex)
-        # New leaves go into the existing groups, at any depth, including a folded one.
+        # New leaves go into the existing groups, at any depth, including a merged
+        # one (later uploads split at every separator and still find it).
         self.assertEqual(sorted((c["name"], c["parent_id"]) for c in plan["categories"]),
                          [("FUT", ids["1-VI"]), ("I", ids["V"])])
         outline = {n["name"]: n["under"] for n in dataset_import.category_outline(plan, ex)}

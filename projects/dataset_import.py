@@ -11,7 +11,9 @@ From that it builds the whole project:
 - Samples        one per `sample` (coordinates from lat/lon, `location`,
                  and the optional ISO alpha-2 `country_code` for the flag)
 - Categories     from the comma-separated `tag`s, split into levels at the
-                 separator, to any depth. Tags sharing a start ("phon-velar",
+                 separator, to any depth; every separator starts a level.
+                 With every_level=False, levels holding a single category
+                 are merged instead: tags sharing a start ("phon-velar",
                  "phon-lateral") are grouped under a parent category named
                  after it ("phon"); "SR-LOC-H-A" and "SR-LOC-V-C" become
                  SR › LOC › H-A and SR › LOC › V-C. A start used by only one
@@ -47,7 +49,7 @@ ROOT_CATEGORY_ID = 1
 TARGET_COLLECTIONS = ("Categories", "MasterPhrases", "Samples", "SamplePhrases")
 
 
-def parse(raw, separator="-", visible=True, existing=None):
+def parse(raw, separator="-", visible=True, existing=None, every_level=True):
     """Read, check and plan an upload in one go. Raises DatasetError with
     row-by-row problems when the file has errors."""
     existing = existing or Existing()
@@ -56,7 +58,8 @@ def parse(raw, separator="-", visible=True, existing=None):
     check_rows(table, problems, existing.samples,
                {ref: m["english"] for ref, m in existing.by_ref.items()})
     problems.raise_if_errors()
-    return build_plan(table, problems, separator=separator, visible=visible, existing=existing)
+    return build_plan(table, problems, separator=separator, visible=visible, existing=existing,
+                      every_level=every_level)
 
 
 def _float(value):
@@ -121,11 +124,13 @@ def _path_name(categories, cid):
     return " › ".join(reversed(names))
 
 
-def _category_tree(tags, separator, existing):
+def _category_tree(tags, separator, existing, every_level=True):
     """New category docs for the tags the project doesn't have yet, updates
     to existing ones, and {tag: category id} for all `tags`.
 
-    Each tag is split into levels at `separator` and placed level by level:
+    Each tag is split into levels at `separator` and placed level by level.
+    With `every_level` (the default) every separator starts a new level.
+    Without it, levels that would hold a single category are merged:
     - a start shared by two or more tags becomes a group category; a tag that
       is itself such a start ("AC" next to "AC-M", "AC-T") is that group;
     - a start used by a single tag isn't a group: the tag becomes one
@@ -195,7 +200,12 @@ def _category_tree(tags, separator, existing):
             group = by_head[head]
             own = next((tag for lv, tag in group if len(lv) == 1), None)
             deeper = [(lv[1:], tag) for lv, tag in group if len(lv) > 1]
-            if len(deeper) < 2:
+            if every_level:
+                if deeper:
+                    place(add(head, parent_id, bool(own), own), deeper)
+                else:
+                    add(head, parent_id, True, own)
+            elif len(deeper) < 2:
                 if own:
                     add(head, parent_id, True, own)
                 for lv, tag in deeper:  # a start used once: keep the rest whole
@@ -209,7 +219,7 @@ def _category_tree(tags, separator, existing):
     return categories, updates, tag_ids
 
 
-def build_plan(table, problems, separator="-", visible=True, existing=None):
+def build_plan(table, problems, separator="-", visible=True, existing=None, every_level=True):
     """Everything an upload of the (already checked) `table` would write,
     plus grouped warnings and stats. `existing` (see load_existing) makes it
     an addition to a project that has data."""
@@ -274,7 +284,7 @@ def build_plan(table, problems, separator="-", visible=True, existing=None):
             )
 
     all_tags = sorted({t for tags in masters.values() for s in tags for t in _tags(s)})
-    categories, category_updates, tag_ids = _category_tree(all_tags, separator, existing)
+    categories, category_updates, tag_ids = _category_tree(all_tags, separator, existing, every_level)
 
     master_docs, master_updates, ref_of = [], [], {}
     matched, next_ref = 0, existing.next_ref

@@ -19,8 +19,10 @@ Invariants kept by every builder (checked in full by ``category_integrity``):
 - a rename keeps the old name in ``aliases`` (with the original import
   string), so uploads still find the category under any name it had.
 
-Ops so far: rename, create, reorder. Move, delete, merge etc. follow in the
-next phases (rms/notes/category_table_editor_plan.md §4).
+Ops so far: rename, create, reorder, move, delete (empty and unused only),
+set_type (while unused), and the outline upload (data.category_outline),
+which combines them. Merge, delete with data etc. follow in the next phase
+(rms/notes/category_table_editor_plan.md §4).
 """
 
 from dataclasses import asdict, dataclass, field
@@ -200,17 +202,18 @@ def plan_rename(snap, category_id, new_name):
 
 def plan_create(snap, parent_id, name, is_leaf=False, position=None):
     """A new category under `parent_id` at `position` among its children
-    (default: last). Its id is assigned when the plan is applied."""
+    (default: last). It carries the temporary id -1 until the plan is
+    applied (negative ids are placeholders, see apply_plan)."""
     snap.get(parent_id)
     name = _clean_name(name)
     _check_sibling_names(snap, parent_id, name)
     siblings = snap.children(parent_id)
     kind = "research question" if is_leaf else "group"
-    plan = Plan("create", None, f"Add {kind} “{name}”", revision=snap.revision)
+    plan = Plan("create", -1, f"Add {kind} “{name}”", revision=snap.revision)
     order = _place(plan, siblings, len(siblings) if position is None else position)
-    doc = {"id": None, "name": name, "parent_id": parent_id, "is_leaf": bool(is_leaf),
+    doc = {"id": -1, "name": name, "parent_id": parent_id, "is_leaf": bool(is_leaf),
            "order": order, "aliases": []}
-    plan.changes.insert(0, Change("insert", "Categories", None, after=doc))
+    plan.changes.insert(0, Change("insert", "Categories", -1, after=doc))
     return plan
 
 
@@ -230,6 +233,92 @@ def plan_reorder(snap, category_id, position):
     return plan
 
 
+def subtree_ids(snap, category_id):
+    """`category_id` and all its descendants."""
+    ids, stack = [], [category_id]
+    while stack:
+        cid = stack.pop()
+        ids.append(cid)
+        stack.extend(c["id"] for c in snap.children(cid))
+    return ids
+
+
+def _ancestor_ids(snap, category_id):
+    ids, seen, cur = [], set(), snap.nodes.get(category_id, {}).get("parent_id")
+    while cur in snap.nodes and cur not in seen:
+        seen.add(cur)
+        ids.append(cur)
+        cur = snap.nodes[cur].get("parent_id")
+    return ids
+
+
+def _path(snap, category_id):
+    names = [snap.nodes[i].get("name") for i in reversed(_ancestor_ids(snap, category_id)) if i != ROOT_ID]
+    return " › ".join(names + [snap.nodes[category_id].get("name")]) if category_id in snap.nodes else ""
+
+
+def plan_move(snap, category_id, parent_id, position=None):
+    """Put a category (with its subtree) under `parent_id`, at `position`
+    among the new siblings (default: last)."""
+    node = snap.get(category_id)
+    target = snap.get(parent_id)
+    if category_id == ROOT_ID:
+        raise PlanError("The root category can't be moved")
+    if node.get("parent_id") == parent_id:
+        if position is None:
+            return Plan("move", category_id, "Nothing to move", revision=snap.revision)
+        return plan_reorder(snap, category_id, position)
+    moved = subtree_ids(snap, category_id)
+    if parent_id in moved:
+        raise PlanError("A category can't be moved into itself or one of its subcategories")
+    if any(snap.nodes[i].get("view_slug") for i in moved) and any(
+            snap.nodes[i].get("view_slug") for i in [parent_id] + _ancestor_ids(snap, parent_id)):
+        raise PlanError("That would put a table inside another table")
+    _check_sibling_names(snap, parent_id, node.get("name") or "")
+    plan = Plan("move", category_id, f"Move “{node.get('name')}” into “{target.get('name')}”",
+                revision=snap.revision)
+    siblings = snap.children(parent_id)
+    order = _place(plan, siblings, len(siblings) if position is None else position)
+    plan.set(category_id, "parent_id", node.get("parent_id"), parent_id)
+    plan.set(category_id, "order", node.get("order"), order)
+    return plan
+
+
+def plan_delete(snap, category_id, references=None):
+    """Remove a category that has no subcategories and nothing linked to it
+    (phrases, transcriptions, answers, a table). Deleting with data comes
+    with the merge/move dialogs of the next phase."""
+    node = snap.get(category_id)
+    if category_id == ROOT_ID:
+        raise PlanError("The root category can't be deleted")
+    if snap.children(category_id):
+        raise PlanError(f"“{node.get('name')}” has subcategories; move or delete those first")
+    if (references or {}).get(category_id):
+        raise PlanError(f"“{node.get('name')}” is linked to {references[category_id]} document(s) "
+                        "(phrases, transcriptions, answers or a table); it can't be deleted yet")
+    plan = Plan("delete", category_id, f"Delete “{node.get('name')}”", revision=snap.revision)
+    plan.changes.append(Change("remove", "Categories", category_id, before=node))
+    return plan
+
+
+def plan_set_type(snap, category_id, is_leaf, references=None):
+    """Make a category a research question or a group, while nothing is
+    linked to it (links are type-specific: question_ids vs category_ids)."""
+    node = snap.get(category_id)
+    if category_id == ROOT_ID:
+        raise PlanError("The root category is always a group")
+    is_leaf = bool(is_leaf)
+    kind = "a research question" if is_leaf else "a group"
+    plan = Plan("set_type", category_id, f"Make “{node.get('name')}” {kind}", revision=snap.revision)
+    if bool(node.get("is_leaf")) == is_leaf:
+        return plan
+    if (references or {}).get(category_id):
+        raise PlanError(f"“{node.get('name')}” is linked to {references[category_id]} document(s); "
+                        "changing its type with data comes in the next phase")
+    plan.set(category_id, "is_leaf", node.get("is_leaf"), is_leaf)
+    return plan
+
+
 def plan_undo(snap, edit, references=None):
     """The inverse of a logged edit (a CategoryEdits doc). Refused when the
     edit was undone already or a later change touched the same fields.
@@ -240,7 +329,17 @@ def plan_undo(snap, edit, references=None):
     references = references or {}
     plan = Plan("undo", edit.get("target_id"), f"Undo: {edit.get('summary') or edit.get('op')}",
                 revision=snap.revision, undoes=edit.get("_key"))
-    for c in reversed(edit.get("changes") or []):
+    changes = edit.get("changes") or []
+    removed = {c.get("doc_id") for c in changes if c.get("kind") == "insert"}
+    parent_after = {i: n.get("parent_id") for i, n in snap.nodes.items()}
+    for c in changes:
+        if c.get("kind") == "set" and c.get("field") == "parent_id":
+            parent_after[c["doc_id"]] = c["before"]
+
+    def children_after_undo(cid):
+        return [i for i, p in parent_after.items() if p == cid and i not in removed]
+
+    for c in reversed(changes):
         if c["collection"] != "Categories" or "kind" not in c:  # (pre-2026-12 log entries have no kind)
             raise PlanError("This edit can't be undone automatically")
         cid = c["doc_id"]
@@ -252,7 +351,7 @@ def plan_undo(snap, edit, references=None):
         elif c["kind"] == "insert":
             if node is None:
                 continue
-            if snap.children(cid):
+            if children_after_undo(cid):
                 raise PlanError(f"“{node.get('name')}” has children now; it can't be removed")
             if references.get(cid):
                 raise PlanError(f"“{node.get('name')}” is linked to data now; it can't be removed")
@@ -304,12 +403,7 @@ def apply_plan(db, plan, actor=None):
     try:
         if plan.revision is not None and txn.collection("Categories").revision() != plan.revision:
             raise StaleTree("The categories were changed in the meantime; reload and try again")
-        new = [c for c in plan.changes if c.kind == "insert" and c.doc_id is None]
-        for change, new_id in zip(new, allocate_ids(txn, len(new)) if new else []):
-            change.doc_id = new_id
-            change.after = {**change.after, "id": new_id}
-            if plan.target_id is None:
-                plan.target_id = new_id
+        _assign_ids(txn, plan)
         for c in plan.changes:
             _write(txn, c)
         edit = _edit_doc(plan, actor)
@@ -327,6 +421,26 @@ def apply_plan(db, plan, actor=None):
 MARK_UNDONE_AQL = "UPDATE {_key: @key, undone_by: @by} IN CategoryEdits"
 SET_AQL = "FOR d IN @@col FILTER d.id == @id UPDATE d WITH @patch IN @@col OPTIONS {keepNull: false}"
 REMOVE_AQL = "FOR d IN @@col FILTER d.id == @id REMOVE d IN @@col"
+
+
+def _assign_ids(db, plan):
+    """Replace the placeholder (negative) ids of new categories with ids
+    from the counter, everywhere they occur in the plan."""
+    temp = [c.doc_id for c in plan.changes if c.kind == "insert" and c.doc_id is not None and c.doc_id < 0]
+    if not temp:
+        return
+    real = dict(zip(temp, allocate_ids(db, len(temp))))
+
+    def fix(value):
+        return real.get(value, value) if isinstance(value, int) else value
+
+    for c in plan.changes:
+        c.doc_id = fix(c.doc_id)
+        if c.kind == "insert":
+            c.after = {**c.after, "id": fix(c.after.get("id")), "parent_id": fix(c.after.get("parent_id"))}
+        elif c.kind == "set" and c.field == "parent_id":
+            c.after = fix(c.after)
+    plan.target_id = fix(plan.target_id)
 
 
 def _write(db, c):
@@ -384,3 +498,39 @@ def reference_counts(db, ids):
         bind_vars={"ids": list(ids)},
     )
     return {i: n for i, n in rows}
+
+
+SUMMARY_AQL = """
+LET ids = @ids
+LET qids = @qids
+LET masters = (FOR m IN MasterPhrases
+                 FILTER (m.question_ids || []) ANY IN ids OR (m.category_ids || []) ANY IN ids
+                 RETURN m.phrase_ref)
+RETURN {
+  master_phrases: LENGTH(masters),
+  phrases: LENGTH(FOR s IN SamplePhrases FILTER s.phrase_ref IN masters RETURN 1),
+  samples: LENGTH(UNIQUE(FOR s IN SamplePhrases FILTER s.phrase_ref IN masters RETURN s.sample)),
+  transcriptions: LENGTH(FOR t IN Transcriptions
+                           FILTER (t.question_ids || []) ANY IN ids OR (t.category_ids || []) ANY IN ids
+                           RETURN 1),
+  answers: LENGTH(FOR a IN Answers FILTER a.question_id IN qids RETURN 1)
+}
+"""
+
+
+def subtree_summary(db, snap, category_id):
+    """What hangs on a category and everything under it, for the editor's
+    side panel: counts of subcategories and linked data, plus the links to
+    the category itself (which decide whether it can be deleted or change
+    type)."""
+    ids = subtree_ids(snap, category_id)
+    qids = [i for i in ids if snap.nodes[i].get("is_leaf") is True]
+    counts = next(iter(db.aql.execute(SUMMARY_AQL, bind_vars={"ids": ids, "qids": qids})))
+    return {
+        "id": category_id,
+        "path": _path(snap, category_id),
+        "groups": len(ids) - len(qids) - (0 if snap.nodes[category_id].get("is_leaf") else 1),
+        "questions": len(qids) - (1 if snap.nodes[category_id].get("is_leaf") else 0),
+        "direct_links": reference_counts(db, [category_id]).get(category_id, 0),
+        **counts,
+    }

@@ -84,6 +84,8 @@ class FakeAql:
             return iter([])
         if query == ops.HISTORY_AQL:
             return iter(sorted(docs["CategoryEdits"], key=lambda e: e["timestamp"], reverse=True)[:b["n"]])
+        if query == ops.SUMMARY_AQL:
+            return iter([{"master_phrases": 2, "phrases": 5, "samples": 3, "transcriptions": 0, "answers": 0}])
         if "COLLECT id = row" in query:  # reference_counts
             return iter([[i, n] for i, n in self.db.references.items() if i in b["ids"]])
         raise AssertionError(f"Unexpected AQL: {query}")
@@ -159,8 +161,8 @@ class CreateTests(SimpleTestCase):
     def test_appends_after_the_last_sibling_by_default(self):
         plan = ops.plan_create(_snap(), 1, "Verbs")
         insert = plan.changes[0]
-        self.assertEqual((insert.kind, insert.doc_id), ("insert", None))
-        self.assertEqual(insert.after, {"id": None, "name": "Verbs", "parent_id": 1, "is_leaf": False,
+        self.assertEqual((insert.kind, insert.doc_id), ("insert", -1))  # placeholder until applied
+        self.assertEqual(insert.after, {"id": -1, "name": "Verbs", "parent_id": 1, "is_leaf": False,
                                         "order": 3000, "aliases": []})
         self.assertEqual(len(plan.changes), 1)
 
@@ -358,3 +360,141 @@ class EditApiTests(SimpleTestCase):
         self.assertEqual(self.call({"op": "rename", "id": 471, "name": "L"}, user=_admin("editor")).status_code, 403)
         self.assertEqual(self.call({"op": "rename", "id": 471, "name": "L"}, project="rlb").status_code, 403)
         self.assertEqual(self.db.node(471)["name"], "Adverbial")
+
+
+class MoveDeleteTypeTests(SimpleTestCase):
+    def test_move_under_another_parent_at_the_end(self):
+        plan = ops.plan_move(_snap(), 472, 900)
+        # 900 has no children: 472 keeps order 1000, only its parent changes.
+        self.assertEqual(_sets(plan), [(472, "parent_id", 471, 900)])
+
+    def test_move_with_position(self):
+        docs = _tree() + [{"id": 901, "name": "x", "parent_id": 900, "order": 1000}]
+        plan = ops.plan_move(_snap(docs), 472, 900, position=0)
+        self.assertEqual(_sets(plan), [(472, "parent_id", 471, 900), (472, "order", 1000, 0)])
+
+    def test_move_into_its_own_subtree_is_refused(self):
+        with self.assertRaisesRegex(ops.PlanError, "into itself"):
+            ops.plan_move(_snap(), 470, 473)
+
+    def test_move_with_the_same_parent_is_a_reorder(self):
+        self.assertEqual(ops.plan_move(_snap(), 900, 1, position=0).op, "reorder")
+
+    def test_a_table_can_not_go_into_a_table(self):
+        docs = _tree()
+        docs[1]["view_slug"] = "adverbs"
+        docs[6]["view_slug"] = "adverbial"
+        with self.assertRaisesRegex(ops.PlanError, "table"):
+            ops.plan_move(_snap(docs), 900, 470)
+
+    def test_delete_only_empty_and_unused(self):
+        with self.assertRaisesRegex(ops.PlanError, "subcategories"):
+            ops.plan_delete(_snap(), 472)
+        with self.assertRaisesRegex(ops.PlanError, "linked"):
+            ops.plan_delete(_snap(), 473, {473: 2})
+        plan = ops.plan_delete(_snap(), 473, {})
+        self.assertEqual([(c.kind, c.doc_id) for c in plan.changes], [("remove", 473)])
+
+    def test_set_type_only_while_unused(self):
+        self.assertEqual(_sets(ops.plan_set_type(_snap(), 900, True)), [(900, "is_leaf", None, True)])
+        self.assertTrue(ops.plan_set_type(_snap(), 473, True).is_noop())
+        with self.assertRaisesRegex(ops.PlanError, "linked"):
+            ops.plan_set_type(_snap(), 473, False, {473: 1})
+
+    def test_delete_and_undo_brings_it_back(self):
+        db = FakeDb()
+        edit = ops.apply_plan(db, ops.plan_delete(ops.load_snapshot(db), 473))
+        self.assertIsNone(db.node(473))
+        ops.apply_plan(db, ops.plan_undo(ops.load_snapshot(db), edit))
+        self.assertEqual(db.node(473)["name"], "Stative")
+
+
+class EditorApiTests(SimpleTestCase):
+    def setUp(self):
+        self.db = FakeDb()
+        self.factory = APIRequestFactory()
+
+    def call(self, action, method="get", data=None, query="", project="kurdish"):
+        make = getattr(self.factory, method)
+        req = make(f"/category-edits/{action}/{query}", data or {}, format="json", HTTP_X_PROJECT=project) \
+            if method == "post" else make(f"/category-edits/{action}/{query}", HTTP_X_PROJECT=project)
+        req.arangodb = self.db
+        force_authenticate(req, user=_admin())
+        return CategoryEditViewSet.as_view({method: action})(req)
+
+    def test_tree_in_sibling_order(self):
+        resp = self.call("tree")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual([n["id"] for n in resp.data["nodes"]][:3], [1, 469, 470])
+        self.assertFalse(resp.data["locked"])
+        self.assertTrue(self.call("tree", project="rlb").data["locked"])
+
+    def test_summary(self):
+        resp = self.call("summary", query="?id=470")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual((resp.data["groups"], resp.data["questions"], resp.data["master_phrases"]), (2, 1, 2))
+        self.assertEqual(self.call("summary", query="?id=5").status_code, 404)
+
+    def test_outline_download_and_upload(self):
+        resp = self.call("outline")
+        self.assertEqual(resp.status_code, 200)
+        text = resp.content.decode()
+        self.assertIn("Adverbial  #471", text)
+        edited = text.replace("Adverbial  #471", "Local adverbs  #471")
+        resp = self.call("outline", "post", {"text": edited, "dry_run": True})
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual(resp.data["report"]["renamed"][0]["to"], "Local adverbs")
+        self.assertEqual(self.db.node(471)["name"], "Adverbial")
+        resp = self.call("outline", "post", {"text": edited})
+        self.assertTrue(resp.data["applied"])
+        self.assertEqual(self.db.node(471)["name"], "Local adverbs")
+
+    def test_tree_hides_meta_pages(self):
+        self.db.docs["Categories"].append({"id": 2, "name": "Meta", "parent_id": 1, "path": "browse/meta/x"})
+        ids = [n["id"] for n in self.call("tree").data["nodes"]]
+        self.assertNotIn(2, ids)
+        self.assertIn(900, ids)
+
+    def test_outline_upload_deletes_unused_missing_and_undoes_as_one_edit(self):
+        text = self.call("outline").content.decode()
+        self.db.references = {473: 2}               # Stative has data
+        # Drop "Adverbial #900" (unused) and "Stative #473" (linked).
+        edited = "\n".join(line for line in text.splitlines() if "#900" not in line and "#473" not in line)
+        resp = self.call("outline", "post", {"text": edited, "delete_missing": True})
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual([d["id"] for d in resp.data["report"]["deleted"]], [900])
+        missing = {m["id"]: m for m in resp.data["report"]["missing"]}
+        self.assertFalse(missing[473]["deletable"])
+        self.assertIsNone(self.db.node(900))
+        self.assertIsNotNone(self.db.node(473))
+        key = resp.data["edit"]["_key"]
+        resp = CategoryEditViewSet.as_view({"post": "undo"})(self._undo_request(key), pk=key)
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual(self.db.node(900)["name"], "Adverbial")
+
+    def _undo_request(self, key):
+        req = self.factory.post(f"/category-edits/{key}/undo/", {}, format="json", HTTP_X_PROJECT="kurdish")
+        req.arangodb = self.db
+        force_authenticate(req, user=_admin())
+        return req
+
+    def test_bad_outline_lists_problems_by_row(self):
+        resp = self.call("outline", "post", {"text": "A  #12345\n"})
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.data["problems"][0]["row"], 1)
+
+    def test_romani_outline_upload_is_refused(self):
+        self.assertEqual(self.call("outline", "post", {"text": "A\n"}, project="rlb").status_code, 403)
+
+    def test_move_delete_set_type_ops(self):
+        def req(data):
+            return self.call("create", "post", data)
+
+        self.assertEqual(req({"op": "move", "id": 473, "parent_id": 900}).status_code, 200)
+        self.assertEqual(self.db.node(473)["parent_id"], 900)
+        self.db.references = {473: 2}
+        self.assertEqual(req({"op": "delete", "id": 473}).status_code, 400)
+        self.db.references = {}
+        self.assertEqual(req({"op": "set_type", "id": 473, "is_leaf": False}).status_code, 200)
+        self.assertEqual(req({"op": "delete", "id": 473}).status_code, 200)
+        self.assertIsNone(self.db.node(473))

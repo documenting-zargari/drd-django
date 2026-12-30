@@ -30,7 +30,7 @@ from rest_framework.viewsets import ViewSet
 from natsort import natsorted
 from arango.exceptions import DocumentInsertError
 
-from data import table_spec
+from data import category_ops, table_auto, table_spec
 from data.category_tree import get_tree
 from data.sample_scope import filter_sample_refs, parse_sample_filters, resolve_sample_scope
 from data.models import (
@@ -3200,6 +3200,8 @@ class ViewViewSet(ArangoModelViewSet):
 
     def list(self, request):
         key = request.query_params.get("slug") or request.query_params.get("filename")
+        if key and table_auto.auto_id(key) is not None:
+            return Response([self._auto_view(request, key)])
         if key:
             doc = self._resolve(key)
             if not doc:
@@ -3209,6 +3211,21 @@ class ViewViewSet(ArangoModelViewSet):
             )
             return Response([serializer.data])
         return super().list(request)
+
+    def retrieve(self, request, pk=None):
+        if table_auto.auto_id(pk) is not None:
+            return Response(self._auto_view(request, pk))
+        return super().retrieve(request, pk=pk)
+
+    @staticmethod
+    def _auto_view(request, slug):
+        """An automatic table (data.table_auto), generated from the tree. Only
+        for a category that is marked with this slug."""
+        snap = category_ops.load_snapshot(request.arangodb)
+        cid = table_auto.auto_id(slug)
+        if snap.nodes.get(cid, {}).get("view_slug") != slug:
+            raise NotFound(detail=f"View not found: {slug}")
+        return table_auto.auto_view(snap, cid)
 
     @staticmethod
     def _resolve(key):

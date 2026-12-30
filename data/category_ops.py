@@ -319,6 +319,78 @@ def plan_set_type(snap, category_id, is_leaf, references=None):
     return plan
 
 
+def _table_conflict(snap, category_id):
+    """The table category above or below `category_id`, if any (tables
+    can't be nested)."""
+    for i in _ancestor_ids(snap, category_id) + subtree_ids(snap, category_id)[1:]:
+        if snap.nodes[i].get("view_slug"):
+            return snap.nodes[i]
+    return None
+
+
+def plan_set_table(snap, category_id, on):
+    """Show a category's subtree as an automatic table, or stop doing so.
+    Tables can't be nested; tables with a stored layout (the Romani ones)
+    aren't switched off here."""
+    from data.table_auto import auto_id, auto_slug
+
+    node = snap.get(category_id)
+    if category_id == ROOT_ID:
+        raise PlanError("The whole project can't be one table; mark its categories instead")
+    name = node.get("name")
+    plan = Plan("set_table", category_id,
+                f"Show “{name}” as a table" if on else f"Stop showing “{name}” as a table",
+                revision=snap.revision)
+    current = node.get("view_slug")
+    if on:
+        if current:
+            return plan
+        other = _table_conflict(snap, category_id)
+        if other:
+            raise PlanError(f"“{name}” is inside or above the table “{other.get('name')}”; "
+                            "tables can't be nested")
+        plan.set(category_id, "view_slug", None, auto_slug(category_id))
+    else:
+        if not current:
+            return plan
+        if auto_id(current) is None:
+            raise PlanError(f"“{name}” has a table with its own layout; it can't be switched off here")
+        plan.set(category_id, "view_slug", current, None)
+    return plan
+
+
+def plan_suggest_tables(snap, limit=None):
+    """Mark default table categories: each top-level category with at most
+    `limit` research questions, bigger ones split at their subcategories.
+    Branches that already contain a table, or lie in one, are left alone."""
+    from data.table_auto import SUGGEST_LIMIT, auto_slug, count_questions
+
+    limit = limit or SUGGEST_LIMIT
+    plan = Plan("suggest_tables", None, "", revision=snap.revision)
+
+    def has_table(cid):
+        return any(snap.nodes[i].get("view_slug") for i in subtree_ids(snap, cid))
+
+    def visit(cid):
+        n = count_questions(snap, cid) + (1 if snap.nodes[cid].get("is_leaf") else 0)
+        if n == 0:
+            return
+        if not has_table(cid) and (n <= limit or not snap.children(cid)):
+            plan.set(cid, "view_slug", None, auto_slug(cid))
+            return
+        if not snap.nodes[cid].get("view_slug"):
+            for child in snap.children(cid):
+                if snap.children(child["id"]) or count_questions(snap, child["id"]):
+                    visit(child["id"])
+
+    for child in snap.children(ROOT_ID):
+        if not child.get("view_slug"):
+            visit(child["id"])
+    k = len(plan.changes)
+    plan.summary = f"Suggest tables: {k} new table{'' if k == 1 else 's'}" if k else "Suggest tables: no changes"
+    return plan
+
+
 def plan_undo(snap, edit, references=None):
     """The inverse of a logged edit (a CategoryEdits doc). Refused when the
     edit was undone already or a later change touched the same fields.

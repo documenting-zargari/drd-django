@@ -3,6 +3,7 @@ Category editor API (project admins and global admins).
 
 - GET  /category-edits/tree/             the whole tree in sibling order, its revision, `locked`
 - GET  /category-edits/summary/?id=      linked data of a category and its subtree
+- GET  /category-edits/table-preview/?id= the automatic table of a category (marked or not)
 - GET  /category-edits/integrity/        integrity report (data.category_integrity)
 - GET  /category-edits/?limit=50         history, newest first
 - POST /category-edits/                  {op, ..., dry_run?, revision?} -> plan (+ edit when applied)
@@ -12,6 +13,8 @@ Category editor API (project admins and global admins).
       op "move":     id, parent_id, position?
       op "delete":   id                (no subcategories, nothing linked)
       op "set_type": id, is_leaf       (nothing linked)
+      op "set_table": id, on           (automatic table; tables can't be nested)
+      op "suggest_tables":             mark default tables (data.table_auto)
 - POST /category-edits/<key>/undo/       {dry_run?}
 - GET  /category-edits/outline/          the tree as an indented text file (data.category_outline)
 - POST /category-edits/outline/          {text, dry_run?, delete_missing?} -> plan + report;
@@ -29,7 +32,7 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.viewsets import ViewSet
 
-from data import category_integrity, category_ops, category_outline
+from data import category_integrity, category_ops, category_outline, table_auto
 from projects.models import DEFAULT_PROJECT
 from user.permissions import IsGlobalOrProjectAdmin, get_project_from_request
 
@@ -63,6 +66,8 @@ OPS = {
     "delete": lambda db, snap, d: category_ops.plan_delete(snap, _int(d, "id"), _refs(db, d)),
     "set_type": lambda db, snap, d: category_ops.plan_set_type(
         snap, _int(d, "id"), bool(d.get("is_leaf")), _refs(db, d)),
+    "set_table": lambda db, snap, d: category_ops.plan_set_table(snap, _int(d, "id"), _flag(d.get("on"))),
+    "suggest_tables": lambda db, snap, d: category_ops.plan_suggest_tables(snap),
 }
 
 
@@ -169,6 +174,16 @@ class CategoryEditViewSet(ViewSet):
         except category_ops.PlanError as e:
             return _error(str(e), status.HTTP_404_NOT_FOUND)
         return Response(category_ops.subtree_summary(db, snap, cid))
+
+    @action(detail=False, methods=["get"], url_path="table-preview")
+    def table_preview(self, request):
+        snap = category_ops.load_snapshot(request.arangodb)
+        try:
+            cid = _int(request.query_params, "id")
+            snap.get(cid)
+        except category_ops.PlanError as e:
+            return _error(str(e), status.HTTP_404_NOT_FOUND)
+        return Response(table_auto.auto_view(snap, cid))
 
     @action(detail=False, methods=["get", "post"])
     def outline(self, request):

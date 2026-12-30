@@ -17,6 +17,7 @@ info is for orientation. Used by ``manage.py check_categories``,
 from dataclasses import dataclass, field
 
 from data.category_ops import COUNTER_KEY, ROOT_ID, Snapshot, load_snapshot
+from data.table_auto import auto_id
 
 MAX_ITEMS = 25
 
@@ -215,6 +216,12 @@ def check_facts(facts):
         outer = table_ancestor(cid)
         if outer is not None:
             r.add("tables.nested", "error", "Table inside another table", cid, f"inside id {outer}")
+        auto = auto_id(nodes[cid]["view_slug"])
+        if auto is not None:  # generated from the tree when opened: nothing stored to check
+            if auto != cid:
+                r.add("tables.auto_mismatch", "error", "Automatic table named after another category", cid,
+                      nodes[cid]["view_slug"])
+            continue
         view = views_by_slug.get(nodes[cid]["view_slug"])
         if view is None:
             r.add("tables.view_missing", "error", "Marked as a table, but its view doesn't exist", cid,
